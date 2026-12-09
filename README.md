@@ -151,7 +151,7 @@ See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the seven modules and t
 
 **Demo mode:** leave `VITE_API_BASE_URL` blank to use deterministic project-specific analysis and browser storage.
 
-**Live mode:** configure `LLM_API_KEY` in the backend `.env` to use the remote AI provider. The key stays in the Node process and is never sent to or bundled into the frontend. Live mode requires the backend and uses SQLite for accounts, profiles, projects, and pipeline runs. If the provider key is absent, the backend remains available and the frontend uses the built-in deterministic project-analysis engine; generated runs are labelled **Demo engine**, workspace diagrams and learning plans are labelled as blueprint-based, and mentor replies identify themselves as built-in. This fallback does not call or imitate OpenAI.
+**Live mode:** configure `LLM_API_KEY` in the backend `.env` to use the remote AI provider. The key stays in the Node process and is never sent to or bundled into the frontend. Live mode requires the backend and uses SQLite for accounts, profiles, projects, and pipeline runs. If the provider key is absent, the backend remains available and the frontend uses the built-in deterministic project-analysis engine; generated runs are labelled **Demo engine**, workspace diagrams and learning plans are labelled as blueprint-based, and mentor replies identify themselves as built-in. This fallback does not call or imitate an external AI provider. If a live pipeline is rejected for exhausted AI billing/quota, the run now explains the cause without futile retries and offers an explicit **Use demo engine** option; demo output is never labelled as live AI.
 
 ## Stack
 
@@ -170,11 +170,11 @@ npm install
 npm run dev
 ```
 
-### Run with the authenticated backend and a real AI model (OpenAI)
+### Run with the authenticated backend and a real AI model (Groq)
 
 1. Copy `.env.example` to `.env` in the project root. The backend also reads `server/.env` for compatibility with setups that created the file from inside the `server` folder; values in `server/.env` take precedence if both files define the same setting.
-2. Set `JWT_SECRET` to a random secret and `LLM_API_KEY` to your OpenAI API key in `.env`. Never put either value in a `VITE_` variable or share it in chat. To allow faculty sign-up, also set `FACULTY_ACCESS_CODE` to a code you give only to faculty.
-   - **OpenAI:** keep `LLM_BASE_URL=https://api.openai.com/v1` and `LLM_MODEL=gpt-4o-mini`.
+2. Set `JWT_SECRET` to a random secret and `LLM_API_KEY` to your Groq API key in `.env`. Never put provider keys in a `VITE_` variable or share them in chat. Set `YOUTUBE_API_KEY` and `UNSPLASH_ACCESS_KEY` in the backend `.env` to enable live tutorial and image search. To allow faculty sign-up, set `FACULTY_ACCESS_CODE` to a private code you share only with faculty; keep it in `.env`, not `.env.example`.
+   - **Groq:** set `LLM_BASE_URL=https://api.groq.com/openai/v1` and `LLM_MODEL=openai/gpt-oss-120b` (the `.env.example` defaults).
    - Optional: `LLM_MAX_TOKENS` (default 4000) limits each answer; `LLM_TIMEOUT_MS` (default 60000) limits the wait for each request.
 3. Leave `VITE_API_BASE_URL=http://127.0.0.1:3000`; it switches account and project data to the server. The SQLite database lives at `server/data/projectmentor.sqlite`, resolved from the project folder regardless of which terminal folder starts the server. The API prints the full database path at startup.
 4. Open two terminals in the project folder:
@@ -189,7 +189,9 @@ npm run dev
 
 5. Open the Vite URL, register/sign in, complete your profile, and submit an idea. The project page polls SQLite-backed run state and displays each agent step. Failed runs can be retried; active runs can be cancelled.
 
-Check backend readiness at `http://127.0.0.1:3000/health`. It reports whether a key is configured; it does not verify the key or make a billable request.
+Check backend readiness at `http://127.0.0.1:3000/health`. It reports whether each provider key is configured without returning the key; it does not verify the key or make a provider request. Test the live integrations by opening a project's **Learning Studio** (YouTube tutorials) and **Visual references** (Unsplash) while signed in. Provider failures are shown in the UI and never presented as live results.
+
+The faculty dashboard's **AI insights** accepts free-text questions in live mode. Answers are generated from saved project plans, progress, check-ins and dashboard health data; the response includes linked evidence, recommendations and caveats. It needs `LLM_API_KEY` and the authenticated backend. The AI is advisory: verify cited records before acting. Groq billing or rate limits can still prevent live responses; check the Groq console's API usage and available credits if a run reports a quota failure.
 
 Each initial live analysis makes four AI requests, one per agent. Each agent retries once after a failure, so a run can make up to eight requests. When an answer fails the JSON check, the retry sends the errors back to the model so it can fix them. A mentor reply, milestone plan adjustment or faculty mentor summary makes one request (with one retry). Responses are capped at 4,000 tokens per attempt (`LLM_MAX_TOKENS`). Each agent is told the exact JSON fields it must return, and its answer is checked against them. API usage may incur charges; monitor your API billing and use synthetic student data for demos. The provider receives project details, relevant student context (skills, course/year, experience, available hours, assessment), and recent mentor conversation text, but not account name or email.
 

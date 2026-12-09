@@ -7,7 +7,7 @@
 import { assessSkills } from '../lib/skills'
 import { runProjectAnalysis } from '../agents/engine'
 import { load, newId, remove, save } from '../lib/storage'
-import type { FacultyMember, FacultyNote, FacultyProfile, FacultyProjectView, GalleryImage, MentorMessage, MentorSummary, MilestoneProgress, MilestoneStatus, NewProjectIdea, PipelineRun, Proficiency, ProjectIdea, ProjectReport, StudentProfile, WorkspaceResult, YouTubeVideo } from '../types/models'
+import type { FacultyInsight, FacultyMember, FacultyNote, FacultyProfile, FacultyProjectView, GalleryImage, MentorMessage, MentorSummary, MilestoneProgress, MilestoneStatus, NewProjectIdea, PipelineRun, Proficiency, ProjectIdea, ProjectReport, StudentProfile, WorkspaceResult, YouTubeVideo } from '../types/models'
 import type { QuizQuestion } from '../lib/questionBank'
 import { completeDemoRun, deleteDemoRuns, getDemoRun, storeDemoRun, triggerDemoRun } from './demoPipeline'
 import { buildLocalMentorReply } from '../lib/mentor'
@@ -130,6 +130,25 @@ export const api = {
     requireFaculty()
     if (isDemoMode) return demoFacultyProjects(false)
     return http<FacultyProjectView[]>('/faculty/projects')
+  },
+
+  async askFacultyInsight(question: string, projects: {
+    id: string
+    health: {
+      score: number
+      status: 'on-track' | 'needs-attention' | 'at-risk'
+      currentWeek: number
+      overdueWeeks: number
+      daysSinceActivity: number | null
+      reasons: string[]
+      milestonePercent: number
+      milestonesDone: number
+      milestonesTotal: number
+    }
+  }[]): Promise<FacultyInsight> {
+    requireFaculty()
+    if (isDemoMode) throw new ApiError('Live AI insights need the authenticated backend and an LLM_API_KEY.')
+    return http<FacultyInsight>('/faculty/insights', { method: 'POST', body: JSON.stringify({ question, projects }) })
   },
 
   async getFacultyProject(projectId: string): Promise<FacultyProjectView | null> {
@@ -491,7 +510,7 @@ export const api = {
       try {
         return await http<PipelineRun>(`/projects/${projectId}/pipeline-runs`, { method: 'POST' })
       } catch (error) {
-        if (!(error instanceof ApiError) || error.status !== 503 || !/LLM_API_KEY|OpenAI API key/i.test(error.message)) throw error
+        if (!(error instanceof ApiError) || error.status !== 503 || !/LLM_API_KEY/i.test(error.message)) throw error
         return triggerBuiltInServerRun(projectId)
       }
     }
@@ -504,6 +523,11 @@ export const api = {
     cacheProject(uid, { ...project, latestRunId: run.id })
     void completeDemoRun(project, profile, run.id)
     return run
+  },
+
+  async triggerDemoPipeline(projectId: string): Promise<PipelineRun> {
+    if (isDemoMode) throw new ApiError('The server-backed demo engine is unavailable in browser-only mode.')
+    return triggerBuiltInServerRun(projectId)
   },
 
   async getPipelineRun(runId: string): Promise<PipelineRun | null> {

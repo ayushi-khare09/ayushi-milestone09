@@ -6,8 +6,9 @@ import { DatabaseSync } from 'node:sqlite'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { searchUnsplashImages, searchYouTubeVideos } from './integrations.mjs'
 
-let mock, apiProcess, apiUrl, folder, providerCalls=0, providerDelayMs=0, providerMode='invalid', systemPrompts=[], retryMessages=[], feasibilityCalls=0
+let mock, apiProcess, apiUrl, folder, providerCalls=0, providerDelayMs=0, providerMode='invalid', systemPrompts=[], retryMessages=[], feasibilityCalls=0, providerContexts=[]
 const FACULTY_CODE='faculty-test-code'
 const request=async(path,{token,method='GET',body}={})=>fetch(`${apiUrl}${path}`,{method,headers:{...(body?{'Content-Type':'application/json'}:{}),...(token?{Authorization:`Bearer ${token}`}:{})},body:body?JSON.stringify(body):undefined})
 const unusedPort=()=>new Promise(resolve=>{const server=createServer();server.listen(0,'127.0.0.1',()=>{const port=server.address().port;server.close(()=>resolve(port))})})
@@ -22,10 +23,22 @@ before(async()=>{
     const system=payload.messages?.[0]?.content??''
     systemPrompts.push(system)
     const context=JSON.parse(payload.messages?.[1]?.content??'{}')
+    providerContexts.push({system,context})
     let response={invalid:true}
     if(payload.messages.length>2) retryMessages.push(payload.messages.at(-1).content)
     if(providerMode==='analysis') response=analysisReply(system,context)
     if(providerMode==='mentor'&&system.includes('Academic Project Mentor')) response={reply:'Start with one small test of the attendance flow, then discuss the result at your next check-in.'}
+    if(providerMode==='insights'&&system.includes('Faculty Project Insights')) response={
+      answer:'The attendance project has no recorded milestone updates yet. Its dashboard health is needs attention, so first confirm whether work has started.',
+      evidence:[{projectId:context.projects[0].id,fact:'The project has no saved milestone updates.'}],
+      recommendations:['Ask the student for a short progress check-in.'],
+      caveats:['No check-in text is available to explain the lack of progress.'],
+    }
+    if(providerMode==='quota') {
+      res.writeHead(429,{'Content-Type':'application/json'})
+      res.end(JSON.stringify({error:{code:'billing_hard_limit_reached',message:'You have no credits remaining.'}}))
+      return
+    }
     if(providerMode==='planner'&&system.includes('Milestone Planning Agent')) {
       const duration=context.project.durationWeeks
       response={
@@ -118,6 +131,38 @@ function seedCompletedRun(project) {
   return run
 }
 
+test('YouTube and Unsplash helpers request live provider data and map usable results',async()=>{
+  let youtubeRequest,unsplashRequest
+  const videos=await searchYouTubeVideos('react beginner tutorial','test-youtube-key',async(url,options)=>{
+    youtubeRequest={url:new URL(url),options}
+    return new Response(JSON.stringify({items:[{
+      id:{videoId:'video_123'},
+      snippet:{title:'React fundamentals',channelTitle:'Web channel',description:'Build a small UI.',publishedAt:'2026-01-01T00:00:00Z',thumbnails:{medium:{url:'https://img.youtube.com/medium.jpg'}}},
+    },{id:{channelId:'not-a-video'},snippet:{title:'Ignore channels'}}]}),{status:200})
+  })
+  const images=await searchUnsplashImages('classroom dashboard','test-unsplash-key',async(url,options)=>{
+    unsplashRequest={url:new URL(url),options}
+    return new Response(JSON.stringify({results:[{
+      id:'image_123',urls:{regular:'https://images.unsplash.com/regular.jpg',small:'https://images.unsplash.com/small.jpg'},
+      alt_description:'A teacher using a dashboard.',links:{html:'https://unsplash.com/photos/image_123'},
+      user:{name:'Photo Artist',links:{html:'https://unsplash.com/@artist'}},
+    }]}),{status:200})
+  })
+  assert.equal(youtubeRequest.url.searchParams.get('key'),'test-youtube-key')
+  assert.equal(youtubeRequest.url.searchParams.get('q'),'react beginner tutorial')
+  assert.equal(videos.length,1)
+  assert.equal(videos[0].url,'https://www.youtube.com/watch?v=video_123')
+  assert.equal(unsplashRequest.options.headers.Authorization,'Client-ID test-unsplash-key')
+  assert.equal(unsplashRequest.url.searchParams.get('query'),'classroom dashboard')
+  assert.equal(images[0].sourceUrl,'https://unsplash.com/photos/image_123')
+  assert.equal(images[0].photographer,'Photo Artist')
+})
+
+test('provider failures are surfaced without returning fabricated live results',async()=>{
+  await assert.rejects(searchYouTubeVideos('tutorial','test-key',async()=>new Response('{}',{status:403})),error=>error.status===502&&/YouTube request failed/.test(error.message))
+  await assert.rejects(searchUnsplashImages('classroom','test-key',async()=>new Response('{}',{status:429})),error=>error.status===502&&/Unsplash request failed/.test(error.message))
+})
+
 test('server auth, SQLite persistence, ownership isolation, and per-agent validation retry',async()=>{
   const register=async(email)=>{const response=await request('/auth/register',{method:'POST',body:{name:'Student User',email,password:'SecurePass123'}});assert.equal(response.status,201);return response.json()}
   const first=await register('one@example.test')
@@ -153,6 +198,20 @@ test('every agent request tells the model the exact JSON fields to return',async
   const feasibilityPrompt=systemPrompts.find(text=>text.includes('Feasibility Analysis'))
   assert.ok(feasibilityPrompt,'the feasibility agent should call the provider')
   for(const field of ['"properties"','"required"','technicalFeasibility','skillFeasibility','implementationComplexity']) assert.ok(feasibilityPrompt.includes(field),`prompt should name ${field}`)
+})
+
+test('pipeline stops retrying exhausted AI quota and stores actionable recovery guidance',async()=>{
+  const {student,project}=await createStudentProject('quota-pipeline@example.test','Quota pipeline project')
+  const callsBefore=providerCalls
+  providerMode='quota'
+  try {
+    const queued=await (await request(`/projects/${project.id}/pipeline-runs`,{method:'POST',token:student.token})).json()
+    const failed=await waitForRun(queued.id,student.token)
+    assert.equal(failed.status,'failed')
+    assert.equal(providerCalls-callsBefore,1,'an exhausted quota must not trigger a futile retry')
+    assert.match(failed.steps[0].error,/billing and available credits/i)
+    assert.doesNotMatch(failed.steps[0].error,/after retry attempts/i)
+  } finally { providerMode='invalid' }
 })
 
 test('unauthenticated project access is rejected',async()=>{
@@ -195,6 +254,38 @@ test('mentor check-ins return and persist a context-aware mentor reply',async()=
     assert.equal(history.length,2)
     assert.equal(history[0].text,messages.studentMessage.text)
   } finally { providerMode='invalid' }
+})
+
+test('faculty AI insights answer a free-form question with grounded evidence',async()=>{
+  providerContexts=[]
+  const {project}=await createStudentProject('faculty-insights-student@example.test','Faculty insights project')
+  const faculty=await (await request('/auth/register',{method:'POST',body:{
+    name:'Insights Teacher',email:'faculty-insights@example.test',password:'SecurePass123',
+    role:'faculty',facultyCode:FACULTY_CODE,specializations:['web'],capacity:10,department:'Computer Science and Engineering',
+  }})).json()
+  const views=await (await request('/faculty/projects',{token:faculty.token})).json()
+  const view=views.find(item=>item.project.id===project.id)
+  assert.ok(view,'the teacher should be able to see the project')
+  providerMode='insights'
+  try {
+    const response=await request('/faculty/insights',{method:'POST',token:faculty.token,body:{
+      question:'What should I ask this student at our next meeting, and why?',
+      projects:[{id:project.id,health:{
+        score:60,status:'needs-attention',currentWeek:1,overdueWeeks:0,daysSinceActivity:null,
+        reasons:['No blueprint yet'],milestonePercent:0,milestonesDone:0,milestonesTotal:0,
+      }}],
+    }})
+    const result=await response.json()
+    assert.equal(response.status,200,JSON.stringify(result))
+    assert.match(result.answer,/milestone updates/i)
+    assert.equal(result.evidence[0].projectId,project.id)
+    assert.ok(result.recommendations.length)
+    const insightCall=providerContexts.find(item=>item.system.includes('Faculty Project Insights'))
+    assert.equal(insightCall.context.question,'What should I ask this student at our next meeting, and why?')
+    assert.equal(insightCall.context.projects[0].project.title,project.title)
+  } finally { providerMode='invalid' }
+  const {student}=await createStudentProject('faculty-insights-denied@example.test')
+  assert.equal((await request('/faculty/insights',{method:'POST',token:student.token,body:{question:'Anything?',projects:[]}})).status,403)
 })
 
 test('milestone progress triggers a planner adjustment and updates the latest blueprint',async()=>{
@@ -631,7 +722,7 @@ test('a backend without an LLM key supports labelled built-in analysis, workspac
     assert.equal(workspaceBody.mindMap.centralTopic,project.title)
     const mentor=await call(`/projects/${project.id}/mentor/messages`,{method:'POST',token:student.token,body:{text:'What should I build next?'}})
     assert.equal(mentor.status,201)
-    assert.match((await mentor.json()).mentorReply.text,/Built-in mentor \(OpenAI not configured\)/)
+    assert.match((await mentor.json()).mentorReply.text,/Built-in mentor \(live AI not configured\)/)
   } finally {
     if(child.exitCode===null){child.kill();await new Promise(resolve=>child.once('exit',resolve))}
     await rm(fallbackFolder,{recursive:true,force:true})

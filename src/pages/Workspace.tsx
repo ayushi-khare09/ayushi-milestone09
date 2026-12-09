@@ -279,9 +279,10 @@ function VisualGallery({ project, run }: { project: ProjectIdea; run: PipelineRu
     <div className="visual-gallery">
       {galleryLoading && <article className="visual-reference"><div className="visual-reference-preview"><LoaderCircle className="spin" size={24} /><span>Loading project images…</span></div></article>}
       {galleryError && <p className="studio-data-note"><CircleAlert size={14} /> {galleryError}</p>}
+      {!galleryLoading && !galleryError && images.length === 0 && <p className="studio-data-note">Unsplash returned no live images for this search. Curated references are listed below.</p>}
       {images.map(image => <article className="visual-reference" key={image.id}>
         <img className="visual-image" src={image.thumb ?? image.url} alt={image.alt} loading="lazy" />
-        <div><span className="muted-label">{image.source}</span><h3>{image.photographer ? `Photo by ${image.photographer}` : 'Project visual reference'}</h3><p>{image.alt}</p>{image.photographerUrl && <a className="button button-ghost button-small" href={image.photographerUrl} target="_blank" rel="noreferrer">View photographer <ExternalLink size={14} /></a>}</div>
+        <div><span className="muted-label">{image.source}</span><h3>{image.photographer ? `Photo by ${image.photographer}` : 'Project visual reference'}</h3><p>{image.alt}</p><div className="visual-attribution">{image.photographerUrl && <a href={image.photographerUrl} target="_blank" rel="noreferrer">Photographer <ExternalLink size={13} /></a>}{image.sourceUrl && <a href={image.sourceUrl} target="_blank" rel="noreferrer">View on Unsplash <ExternalLink size={13} /></a>}</div></div>
       </article>)}
       {references.map(reference => <article className="visual-reference" key={reference.title}>
         <div className="visual-reference-preview"><Network size={28} /><span>{project.title}</span></div>
@@ -300,6 +301,7 @@ function LearningStudio({ project, run, workspace }: { project: ProjectIdea; run
   })
   const [filter, setFilter] = useState('')
   const [youtubeVideos, setYoutubeVideos] = useState<Record<string, YouTubeVideo[]>>({})
+  const [youtubeErrors, setYoutubeErrors] = useState<Record<string, string>>({})
   const scope = run.results!.scopeAndStack
   const stack = scope.techStack.map(item => item.choice)
   const resources = useMemo(() => {
@@ -350,8 +352,13 @@ function LearningStudio({ project, run, workspace }: { project: ProjectIdea; run
     let cancelled = false
     stack.slice(0, 4).forEach((technology, index) => {
       api.searchProjectVideos(project.id, `${technology} ${index === 0 ? 'beginner tutorial' : 'project tutorial'} programming`).then(videos => {
-        if (!cancelled) setYoutubeVideos(current => ({ ...current, [technology]: videos }))
-      }).catch(() => undefined)
+        if (!cancelled) {
+          setYoutubeVideos(current => ({ ...current, [technology]: videos }))
+          setYoutubeErrors(current => ({ ...current, [technology]: '' }))
+        }
+      }).catch(error => {
+        if (!cancelled) setYoutubeErrors(current => ({ ...current, [technology]: errorMessage(error) }))
+      })
     })
     return () => { cancelled = true }
   }, [project.id, stack.join('|')])
@@ -368,10 +375,11 @@ function LearningStudio({ project, run, workspace }: { project: ProjectIdea; run
         <label className="resource-search"><Search size={15} /><input value={filter} onChange={event => setFilter(event.target.value)} placeholder="Filter resources" /></label>
         <div className="resource-list">{visibleResources.map(resource => <article key={resource.id}><div><span className="muted-label">{resource.group}</span><h3>{resource.title}</h3><p>{resource.description}</p></div><div className="resource-actions"><a className="button button-ghost button-small" href={resource.url} target="_blank" rel="noreferrer">Open <ExternalLink size={14} /></a><button type="button" className="icon-button" aria-label={saved.includes(resource.id) ? 'Remove saved resource' : 'Save resource'} onClick={() => toggleSaved(resource.id)}>{saved.includes(resource.id) ? <BookmarkCheck size={17} /> : <Bookmark size={17} />}</button></div></article>)}</div>
         <h3 className="youtube-heading">YouTube tutorials</h3>
+        {Object.values(youtubeErrors).some(Boolean) && <p className="studio-data-note"><CircleAlert size={14} /> Live YouTube results could not be loaded for every technology. Open a YouTube search below or try again later.</p>}
         {stack.slice(0, 4).flatMap((technology, index) => {
           const videos = youtubeVideos[technology] ?? []
           return videos.length ? videos.slice(0, 2).map(video => <a className="youtube-resource youtube-video" key={`${technology}-${video.id}`} href={video.url} target="_blank" rel="noreferrer">{video.thumbnail ? <img src={video.thumbnail} alt="" /> : <span><Plus size={14} /></span>}<div><strong>{video.title}</strong><p>{video.channelTitle} · {technology}</p></div><ExternalLink size={14} /></a>) :
-            [<a className="youtube-resource" key={technology} href={`https://www.youtube.com/results?search_query=${encodeURIComponent(`${technology} tutorial ${index === 0 ? 'beginner' : 'project'} programming`)}`} target="_blank" rel="noreferrer"><span><Plus size={14} /></span><div><strong>Search verified YouTube tutorials</strong><p>{technology} · opens YouTube search</p></div><ExternalLink size={14} /></a>]
+            [<a className="youtube-resource" key={technology} href={`https://www.youtube.com/results?search_query=${encodeURIComponent(`${technology} tutorial ${index === 0 ? 'beginner' : 'project'} programming`)}`} target="_blank" rel="noreferrer"><span><Plus size={14} /></span><div><strong>Search on YouTube</strong><p>{technology} · opens YouTube search results</p></div><ExternalLink size={14} /></a>]
         })}
       </aside>
     </div>

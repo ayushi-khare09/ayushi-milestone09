@@ -65,6 +65,20 @@ export default function ProjectRun() {
     }
   }
 
+  const triggerDemo = async () => {
+    if (!project) return
+    setTriggering(true)
+    setActionError(null)
+    try {
+      const next = await api.triggerDemoPipeline(project.id)
+      setProject({ ...project, latestRunId: next.id })
+    } catch (e) {
+      setActionError(errorMessage(e))
+    } finally {
+      setTriggering(false)
+    }
+  }
+
   const cancel = async () => {
     if (!run) return
     setCancelling(true)
@@ -109,7 +123,7 @@ export default function ProjectRun() {
 
       {loading && !run ? <p className="page-loading"><LoaderCircle className="spin" size={18} /> Loading analysis…</p>
         : run ? <>
-            <PipelinePanel run={run} onRetry={trigger} retrying={triggering} onCancel={cancel} cancelling={cancelling} />
+            <PipelinePanel run={run} onRetry={trigger} onDemo={triggerDemo} retrying={triggering} onCancel={cancel} cancelling={cancelling} />
             {run.results && <Blueprint key={run.id} run={run} project={project} tab={tab} onTab={setTab} onNotice={setNotice} onRunCreated={next => setProject(current => current ? { ...current, latestRunId: next.id } : current)} />}
           </>
           : (
@@ -414,8 +428,10 @@ function MilestoneStatusPicker({ week, status, saving, onSelect }: { week: numbe
   </div>
 }
 
-function PipelinePanel({ run, onRetry, retrying, onCancel, cancelling }: { run: PipelineRun; onRetry: () => void; retrying: boolean; onCancel: () => void; cancelling: boolean }) {
+function PipelinePanel({ run, onRetry, onDemo, retrying, onCancel, cancelling }: { run: PipelineRun; onRetry: () => void; onDemo: () => void; retrying: boolean; onCancel: () => void; cancelling: boolean }) {
   const steps = new Map(run.steps.map(s => [s.agentId, s]))
+  const quotaFailure = run.status === 'failed' && run.steps.some(step => step.status === 'failed' &&
+    /no credits|insufficient[_\s-]?quota|credit[_\s-]?balance|billing|quota exceeded|spending limit/i.test(step.error ?? ''))
   const [expanded, setExpanded] = useState<string | null>(() => run.steps.find(s => s.status === 'failed' || s.status === 'running')?.agentId ?? null)
   const doneCount = run.steps.filter(step => step.status === 'completed').length
   const progress = run.status === 'completed' ? 100 : Math.round(doneCount / run.steps.length * 100)
@@ -440,7 +456,7 @@ function PipelinePanel({ run, onRetry, retrying, onCancel, cancelling }: { run: 
       <p className="pipeline-note" aria-live="polite">
         {run.status === 'queued'
           ? <>Your idea was submitted on {formatDate(run.createdAt)} and is waiting for analysis to start.</>
-          : run.status === 'completed' ? 'All four specialist agents completed and their outputs passed validation.' : run.status === 'failed' ? 'An agent failed. Review its message and retry the analysis.' : run.status === 'cancelled' ? 'Analysis was cancelled.' : 'The specialist agents are working through the project plan.'}
+          : run.status === 'completed' ? 'All four specialist agents completed and their outputs passed validation.' : run.status === 'failed' ? quotaFailure ? 'The live AI provider rejected this run because its API quota or billing limit is exhausted.' : 'An agent failed. Review its message and retry the analysis.' : run.status === 'cancelled' ? 'Analysis was cancelled.' : 'The specialist agents are working through the project plan.'}
       </p>
       {run.status === 'completed' && run.analysisMode && (
         <p className="pipeline-note" role="status">
@@ -457,10 +473,11 @@ function PipelinePanel({ run, onRetry, retrying, onCancel, cancelling }: { run: 
       )}
       {run.status === 'failed' && (
         <div className="pipeline-retry">
-          <p>Review the error shown for the failed agents, then retry the analysis.</p>
+          <p>{quotaFailure ? 'Add API credits or resolve the billing limit and retry live analysis. Or use the clearly labelled built-in demo engine now.' : 'Review the error shown for the failed agents, then retry the analysis.'}</p>
           <button type="button" className="button button-primary" onClick={onRetry} disabled={retrying}>
-            {retrying ? <><LoaderCircle size={16} className="spin" /> Retrying…</> : <><RotateCcw size={15} /> Retry analysis</>}
+            {retrying ? <><LoaderCircle size={16} className="spin" /> Retrying…</> : <><RotateCcw size={15} /> {quotaFailure ? 'Retry live analysis' : 'Retry analysis'}</>}
           </button>
+          {quotaFailure && <button type="button" className="button button-ghost" onClick={onDemo} disabled={retrying}>Use demo engine</button>}
         </div>
       )}
       {(run.status === 'queued' || run.status === 'running') && run.analysisMode === 'live' && (

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import {
-  Activity, AlertTriangle, ArrowRight, Bell, BellRing, CalendarDays, Check, ChevronLeft, ChevronRight,
+  Activity, AlertTriangle, ArrowRight, Bell, BellRing, CalendarDays, Check, ChevronLeft, ChevronRight, CircleAlert, LoaderCircle,
   CircleCheck, Clock3, FileCheck2, FolderKanban, Info, LayoutDashboard, MessageSquareText, Pencil,
   Printer, Search, Send, Sparkles, Users, X,
 } from 'lucide-react'
@@ -20,7 +20,7 @@ import { load, save } from '../lib/storage'
 import { weekDeadline } from '../lib/weekTasks'
 import { api, isDemoMode } from '../services/api'
 import type {
-  DoubtSession, FacultyMember, FacultyProjectView, FacultyReview, FacultyRequest,
+  DoubtSession, FacultyInsight, FacultyMember, FacultyProjectView, FacultyReview, FacultyRequest,
   MentorMessage, ProjectDomain,
 } from '../types/models'
 
@@ -510,7 +510,9 @@ function DoubtSessions({ rows, facultyId }: { rows: Row[]; facultyId: string }) 
 
 function AIInsights({ rows }: { rows: Row[] }) {
   const [question, setQuestion] = useState('')
-  const [answer, setAnswer] = useState('')
+  const [answer, setAnswer] = useState<FacultyInsight | null>(null)
+  const [answerError, setAnswerError] = useState('')
+  const [answerLoading, setAnswerLoading] = useState(false)
   const insights = rows.map(row => {
     if (row.health.status === 'at-risk') return { row, title: 'Immediate guidance recommended', reason: row.health.reasons.join('. '), action: 'Schedule a check-in and unblock the oldest overdue milestone.' }
     if ((row.health.daysSinceActivity ?? 0) > 14) return { row, title: 'Student has not updated progress recently', reason: `Last update was ${lastUpdateText(row.health).toLowerCase()}.`, action: 'Send a progress reminder and ask for a concise check-in.' }
@@ -519,32 +521,50 @@ function AIInsights({ rows }: { rows: Row[] }) {
     return null
   }).filter((item): item is NonNullable<typeof item> => Boolean(item)).slice(0, 8)
 
-  const ask = (event: FormEvent) => {
+  const ask = async (event: FormEvent) => {
     event.preventDefault()
-    const q = question.toLowerCase()
-    if (/haven|not updated|inactive/.test(q)) {
-      const quiet = rows.filter(row => (row.health.daysSinceActivity ?? 0) > 14)
-      setAnswer(quiet.length ? `Students without a recent update: ${quiet.map(row => row.student.name).join(', ')}.` : 'No assigned student is inactive for more than 14 days.')
-    } else if (/delayed|at risk|behind/.test(q)) {
-      const delayed = rows.filter(row => row.health.status === 'at-risk')
-      setAnswer(delayed.length ? `Delayed projects: ${delayed.map(row => `${row.project.title} (${row.student.name})`).join(', ')}.` : 'No assigned project is currently delayed.')
-    } else if (/approval|awaiting|review/.test(q)) {
-      const pending = rows.filter(row => row.run?.status === 'completed' && !row.summary)
-      setAnswer(pending.length ? `Projects awaiting review: ${pending.map(row => row.project.title).join(', ')}.` : 'No project is awaiting a review right now.')
-    } else if (/summary|progress/.test(q)) {
-      const average = rows.length ? Math.round(rows.reduce((sum, row) => sum + row.health.summary.milestonePercent, 0) / rows.length) : 0
-      setAnswer(`Across ${rows.length} assigned projects, average planned milestone progress is ${average}%. ${rows.filter(row => row.health.status === 'at-risk').length} projects are at risk and ${rows.filter(row => row.health.status === 'needs-attention').length} need attention.`)
-    } else if (/guidance|immediate/.test(q)) {
-      const needs = rows.filter(row => row.health.status !== 'on-track')
-      setAnswer(needs.length ? `Students needing immediate guidance: ${needs.map(row => row.student.name).join(', ')}.` : 'All assigned students are currently on track.')
-    } else setAnswer('I can summarize delayed projects, inactive students, projects awaiting approval, students needing guidance, or overall assigned-student progress.')
+    setAnswer(null)
+    setAnswerError('')
+    setAnswerLoading(true)
+    try {
+      const result = await api.askFacultyInsight(question, rows.map(row => ({
+        id: row.project.id,
+        health: {
+          score: row.health.score,
+          status: row.health.status,
+          currentWeek: row.health.currentWeek,
+          overdueWeeks: row.health.overdueWeeks,
+          daysSinceActivity: row.health.daysSinceActivity,
+          reasons: row.health.reasons,
+          milestonePercent: row.health.summary.milestonePercent,
+          milestonesDone: row.health.summary.milestonesDone,
+          milestonesTotal: row.health.summary.milestonesTotal,
+        },
+      })))
+      setAnswer(result)
+    } catch (error) {
+      setAnswerError(errorMessage(error))
+    } finally {
+      setAnswerLoading(false)
+    }
   }
 
   return <div className="faculty-insights-layout">
     <section className="panel faculty-assistant">
       <div className="panel-head"><div><p className="faculty-eyebrow">AI FACULTY ASSISTANT</p><h2>Ask about your assigned students</h2></div><Sparkles size={18} /></div>
-      <form onSubmit={ask}><input value={question} onChange={event => setQuestion(event.target.value)} placeholder="Which students haven’t updated their progress?" /><button type="submit" className="button button-primary" disabled={!question.trim()}><Send size={15} /> Ask</button></form>
-      {answer && <div className="faculty-assistant-answer" role="status"><Sparkles size={16} /><p>{answer}</p></div>}
+      <p className="faculty-assistant-hint">Answers use current project plans, progress, check-ins and health data. Review the cited records before acting.</p>
+      <form onSubmit={ask}><input value={question} onChange={event => setQuestion(event.target.value)} placeholder="Ask a question about projects or student progress…" maxLength={500} /><button type="submit" className="button button-primary" disabled={!question.trim() || answerLoading}><Send size={15} /> Ask</button></form>
+      {answerLoading && <p className="faculty-insight-loading" role="status"><LoaderCircle className="spin" size={16} /> Checking project records and preparing an answer…</p>}
+      {answerError && <p className="form-error faculty-insight-error" role="alert"><CircleAlert size={15} /> {answerError}</p>}
+      {answer && <div className="faculty-insight-answer" role="status">
+        <div className="faculty-assistant-answer"><Sparkles size={16} /><p>{answer.answer}</p></div>
+        {answer.evidence.length > 0 && <section><strong>Evidence from project records</strong><ul>{answer.evidence.map((item, index) => {
+          const row = rows.find(candidate => candidate.project.id === item.projectId)
+          return <li key={`${item.projectId}-${index}`}><Link to={`/faculty/projects/${item.projectId}`}>{row?.student.name ?? 'Project'} · {row?.project.title ?? 'Open project'}</Link><span>{item.fact}</span></li>
+        })}</ul></section>}
+        {answer.recommendations.length > 0 && <section><strong>Recommended next steps</strong><ul>{answer.recommendations.map((item, index) => <li key={index}>{item}</li>)}</ul></section>}
+        {answer.caveats.length > 0 && <section><strong>Limitations to keep in mind</strong><ul>{answer.caveats.map((item, index) => <li key={index}>{item}</li>)}</ul></section>}
+      </div>}
     </section>
     <section className="panel">
       <div className="panel-head"><div><p className="faculty-eyebrow">ACTIVITY-BASED INSIGHTS</p><h2>Recommended actions</h2></div></div>

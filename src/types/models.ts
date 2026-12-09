@@ -344,6 +344,13 @@ export interface FacultyProjectView {
   notes?: FacultyNote[]
 }
 
+export interface FacultyInsight {
+  answer: string
+  evidence: { projectId: string; fact: string }[]
+  recommendations: string[]
+  caveats: string[]
+}
+
 // ── Faculty workspace additions ──
 
 export type FacultyRequestCategory = 'message' | 'doubt' | 'review' | 'approval' | 'update'
