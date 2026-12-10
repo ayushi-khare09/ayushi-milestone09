@@ -17,10 +17,11 @@ for (const envFile of [resolve(serverDir, '.env'), resolve(projectDir, '.env')])
 
 const { authenticate, createProject, databasePath, deleteProject, failInterruptedRuns, getMilestoneProgress, getProfile, getProject, getRun, isCancelled, listProjects, login, logout, ownsProfile, register, requestCancel, saveProfile, saveRun, setLatestRun, setLatestRunIfNewest, setMilestoneProgress,
   saveMentorMessage, saveFacultyMentorMessage, getMentorMessages, saveReport, listReports, listFacultyReports, getReport, listAllProjects, getAnyProject, saveMentorSummary, listFacultyNotes, addFacultyNote, deleteFacultyNote,
-  assignMentor, assignUnassigned, facultyMembers, getFacultyProfile, saveFacultyProfile, getMentor, setMentor, getProjectWithMentor,
-  createPasswordReset, resetPasswordWithToken, RESET_TOKEN_MINUTES, notifyNewProject, listFacultyNotifications, markFacultyNotificationRead, markAllFacultyNotificationsRead, getFacultyMentorMessages } = await import('./store.mjs')
+  assignUnassigned, facultyMembers, getFacultyProfile, saveFacultyProfile, getMentor, setMentor, getProjectWithMentor,
+  createPasswordReset, resetPasswordWithToken, RESET_TOKEN_MINUTES, listFacultyNotifications, markFacultyNotificationRead, markAllFacultyNotificationsRead, getFacultyMentorMessages,
+  listStudentNotifications, markStudentNotificationRead } = await import('./store.mjs')
 const DOMAINS = ['ai_ml','web','mobile','iot','data','other']
-const facultyProfileSchema = z.object({ specializations: z.array(z.enum(DOMAINS)).min(1).max(3).transform(list => [...new Set(list)]), capacity: z.number().int().min(1).max(60).default(15), department: z.string().trim().min(2, 'Enter your department.').max(80) })
+const facultyProfileSchema = z.object({ specializations: z.array(z.enum(DOMAINS)).min(1).max(3).transform(list => [...new Set(list)]), capacity: z.number().int().min(1).max(50).default(50), department: z.string().trim().min(2, 'Enter your department.').max(80) })
 // Projects created before mentors existed (or while there was no faculty) get one now.
 assignUnassigned()
 // A restart loses the in-memory work of any run that was still active; mark those failed so they can be retried.
@@ -673,7 +674,7 @@ const server = createServer(async (request, response) => {
       if (facultyMessages && request.method==='POST') {
         const body=z.object({text:z.string().trim().min(1).max(4000)}).parse(await readJson(request))
         if(!getAnyProject(facultyMessages[1])) throw Object.assign(new Error('Project not found.'),{status:404})
-        sendJson(request,response,201,saveFacultyMentorMessage(facultyMessages[1],body.text)); return
+        sendJson(request,response,201,saveFacultyMentorMessage(facultyMessages[1],user,body.text)); return
       }
       const facultyReports=url.pathname.match(/^\/faculty\/projects\/([^/]+)\/reports$/)
       if (facultyReports && request.method==='GET') {
@@ -739,6 +740,15 @@ const server = createServer(async (request, response) => {
 
     if (url.pathname.startsWith('/auth/') || url.pathname.startsWith('/students') || url.pathname.startsWith('/projects') || url.pathname.startsWith('/pipeline-runs')) {
       const user=authenticate(request)
+      if (url.pathname.startsWith('/students/notifications')) {
+        if (user.role !== 'student') throw Object.assign(new Error('Only student accounts can read student notifications.'),{status:403})
+        if (request.method==='GET' && url.pathname==='/students/notifications') { sendJson(request,response,200,listStudentNotifications(user)); return }
+        const studentNotificationMatch=url.pathname.match(/^\/students\/notifications\/([^/]+)\/read$/)
+        if (studentNotificationMatch && request.method==='POST') {
+          if(!markStudentNotificationRead(user,studentNotificationMatch[1])) throw Object.assign(new Error('Notification not found.'),{status:404})
+          sendJson(request,response,200,{id:studentNotificationMatch[1],read:true}); return
+        }
+      }
       if (request.method==='GET' && url.pathname==='/students/me') { const profile=getProfile(user); if(!profile) throw Object.assign(new Error('You have not created a profile yet.'),{status:404}); sendJson(request, response,200,profile); return }
       if (request.method==='POST' && url.pathname==='/students/quiz-questions') {
         const body=z.object({ skill: z.string().trim().min(2).max(30) }).parse(await readJson(request))
@@ -763,7 +773,7 @@ const server = createServer(async (request, response) => {
       if (profileMatch && request.method==='PUT') { if(!ownsProfile(user,profileMatch[1])) throw Object.assign(new Error('Profile not found.'),{status:404}); const body=profileInputSchema.parse(await readJson(request)); body.assessment=assessProfile(body); sendJson(request, response,200,saveProfile(user,body)); return }
       const studentProjects=url.pathname.match(/^\/students\/([^/]+)\/projects$/)
       if (studentProjects && request.method==='GET') { if(!ownsProfile(user,studentProjects[1])) throw Object.assign(new Error('Profile not found.'),{status:404}); sendJson(request, response,200,listProjects(user,studentProjects[1])); return }
-      if (request.method==='POST' && url.pathname==='/projects') { const body=projectInputSchema.parse(await readJson(request)); if(!ownsProfile(user,body.studentId)) throw Object.assign(new Error('Profile not found.'),{status:404}); if(body.domain==='other' && !body.customDomain?.trim()) throw Object.assign(new Error('Please specify the project domain.'),{status:422}); const project=createProject(body); assignMentor(project); notifyNewProject(project); auditLog('project_create', { userId: user.id, studentId: body.studentId, projectId: project.id, domain: body.domain }); sendJson(request, response,201,project); return }
+      if (request.method==='POST' && url.pathname==='/projects') { const body=projectInputSchema.parse(await readJson(request)); if(!ownsProfile(user,body.studentId)) throw Object.assign(new Error('Profile not found.'),{status:404}); if(body.domain==='other' && !body.customDomain?.trim()) throw Object.assign(new Error('Please specify the project domain.'),{status:422}); const project=createProject(body); auditLog('project_create', { userId: user.id, studentId: body.studentId, projectId: project.id, domain: body.domain }); sendJson(request, response,201,project); return }
       const projectMatch=url.pathname.match(/^\/projects\/([^/]+)$/)
       if(projectMatch && request.method==='GET') { const project=getProjectWithMentor(user,projectMatch[1]); if(!project) throw Object.assign(new Error('Project not found.'),{status:404}); sendJson(request, response,200,project); return }
       if(projectMatch && request.method==='DELETE') { if(!deleteProject(user,projectMatch[1])) throw Object.assign(new Error('Project not found.'),{status:404}); auditLog('project_delete', { userId: user.id, projectId: projectMatch[1] }); applySecurityHeaders(request, response); response.writeHead(204);response.end();return }

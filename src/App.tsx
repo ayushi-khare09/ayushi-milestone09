@@ -1,14 +1,14 @@
 import { useEffect, useState, Suspense, lazy } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
-import { Link, NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom'
+import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { BookOpenText, CalendarDays, FileCheck2, FolderKanban, LayoutDashboard, Map, MessageCircle, Network, PanelLeftClose, PanelLeftOpen, Plus, Settings as SettingsIcon, Sparkles, UserRound, Users } from 'lucide-react'
 import { RequireAuth, RequireFaculty, useAuth } from './auth/AuthContext'
-import { Brand, PageLoading } from './components/ui'
+import { Brand, errorMessage, PageLoading } from './components/ui'
 import { UserMenu } from './components/UserMenu'
 import { ThemeMenu, ThemeToggle } from './components/ThemeMenu'
 import { SiteFooter } from './components/SiteFooter'
 import { api } from './services/api'
-import type { StudentProfile } from './types/models'
+import type { StudentFacultyNotification, StudentProfile } from './types/models'
 import Home from './pages/Home'
 import Onboarding from './pages/Onboarding'
 const CreateProject = lazy(() => import('./pages/CreateProject'))
@@ -130,9 +130,65 @@ function App() {
         </motion.main>
       </AnimatePresence>
       <SiteFooter />
+      {user?.role === 'student' && <StudentFacultyAlert studentId={user.id} />}
       {!isFaculty && user && <InspirationModal studentName={user.name} />}
     </div>
   )
+}
+
+function StudentFacultyAlert({ studentId }: { studentId: string }) {
+  const navigate = useNavigate()
+  const [notifications, setNotifications] = useState<StudentFacultyNotification[]>([])
+  const [dismissedId, setDismissedId] = useState<string | null>(null)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    let active = true
+    const refresh = async () => {
+      try {
+        const latest = await api.listStudentNotifications()
+        if (active) { setNotifications(latest); setError('') }
+      } catch (reason) {
+        if (active) setError(errorMessage(reason))
+      }
+    }
+    void refresh()
+    const timer = window.setInterval(() => { void refresh() }, 8000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [studentId])
+
+  const unread = notifications.filter(notification => !notification.read)
+  const current = unread.find(notification => notification.id !== dismissedId)
+
+  const markRead = async (notification: StudentFacultyNotification) => {
+    try {
+      await api.markStudentNotificationRead(notification.id)
+      setNotifications(items => items.map(item => item.id === notification.id ? { ...item, read: true, readAt: new Date().toISOString() } : item))
+      setError('')
+    } catch (reason) {
+      setError(errorMessage(reason))
+    }
+  }
+
+  const openConversation = async (notification: StudentFacultyNotification) => {
+    navigate(`/mentor?project=${encodeURIComponent(notification.projectId)}&message=${encodeURIComponent(notification.messageId)}`)
+    await markRead(notification)
+  }
+
+  return <>
+    {current && <aside className="student-faculty-alert" aria-live="polite" aria-label="New faculty message">
+      <button className="student-faculty-alert-dismiss" type="button" aria-label="Dismiss message alert" onClick={() => setDismissedId(current.id)}>×</button>
+      <strong>Message from {current.facultyName}</strong>
+      <p>{current.message}</p>
+      <div className="student-faculty-alert-actions">
+        <button className="button button-primary button-small" type="button" onClick={() => void openConversation(current)}>Open in AI Mentor</button>
+        <button className="link-button" type="button" onClick={() => void markRead(current)}>Mark read</button>
+      </div>
+      {unread.length > 1 && <small>{unread.length} unread faculty messages</small>}
+      {error && <p className="student-faculty-alert-error" role="status">{error}</p>}
+    </aside>}
+    {error && !current && <p className="student-faculty-alert-error" role="status">{error}</p>}
+  </>
 }
 
 function StudentSidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle: () => void }) {

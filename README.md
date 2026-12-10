@@ -90,7 +90,7 @@ A student describes a project idea in 2–3 lines. Four AI agents turn it into a
 
 ### Removed on purpose
 - **Readiness score** – replaced by "Skills for this project". The score is still calculated and stored, because the backend expects it.
-- **Pace tile** and **notifications** – removed at the user's request.
+- **Pace tile** – removed at the user's request.
 - **Hackathon, internship and personal-learning** project purposes – the brief is about academic projects, so only mini and final-year projects remain.
 
 ## Project structure
@@ -129,7 +129,7 @@ Faculty see every student project. They can send feedback, but they cannot chang
 - **Sign up:** on the register page choose **Faculty** and type the faculty access code.
   - Live mode: the code is `FACULTY_ACCESS_CODE` in `.env`. If it is empty, nobody can sign up as faculty.
   - Demo mode: the code is `STRATUM-FACULTY`. Faculty see the students who signed up in the same browser.
-- **Faculty mentors:** at sign-up, faculty enter their department (for example Computer Science and Engineering), choose 1–3 areas (AI / ML, Web / Full stack, Mobile, IoT, Data, Other) and the most students they can mentor (default 15). Each new project gets one mentor. The student's branch is compared with the faculty department (ignoring capital letters and extra spaces). Only teachers from the student's own department are used, and only while they are under their limit. Priority:
+- **Faculty mentors:** at sign-up, faculty enter their department (for example Computer Science and Engineering), choose 1–3 areas (AI / ML, Web / Full stack, Mobile, IoT, Data, Other) and the most students they can mentor (default and maximum 50). The limit can be set from 1 to 50; a student's multiple projects count as one student. Each new project gets one mentor. The student's branch is compared with the faculty department (ignoring capital letters and extra spaces). Only teachers from the student's own department are used, and only while they are under their limit. Priority:
   | Priority | Allocation rule |
   |---|---|
   | 1 | Same department + same area |
@@ -262,5 +262,5 @@ This starter uses a custom design built on React, Tailwind CSS, Motion, and Luci
 
 - **AI provider.** The API talks to any OpenAI-compatible service. Choose it in `.env` with `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_BASE_URL` and `LLM_MODEL`; add `LLM_FALLBACK_*` for a second model that is tried when the first is rate-limited, out of credits or unreachable. Keys stay on the server. When every provider fails, the API returns the reason (`code`: `quota`, `rate_limit`, `auth`, `network`, …) and never a made-up answer. `GET /health` lists the active providers.
 - **Password recovery.** `POST /auth/forgot-password` emails a link to `/reset-password?token=…`. The token is random, stored only as a SHA-256 hash, works once and expires after 30 minutes; using it signs out every older session. Email needs `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS` and `MAIL_FROM`. Without them, development prints the link in the API console and production refuses the request.
-- **Faculty notifications.** Creating a project saves a notification for its assigned mentor (or for every faculty member when no mentor could be assigned). `GET /faculty/notifications`, `POST /faculty/notifications/:id/read` and `POST /faculty/notifications/read-all` serve the bell menu and the sign-in popup; the dashboard asks again every 30 seconds.
+- **Faculty notifications.** New projects, milestone changes and student help messages are saved for the assigned mentor. Notifications persist with read state, appear in the bell menu and sign-in popup, and the dashboard polls every 30 seconds. Faculty replies are saved in the student's project conversation and trigger a persisted student alert that opens that conversation in AI Mentor; AI Mentor guidance continues to work independently.
 - **Development server.** Tailwind only scans `src/`, and Vite ignores `server/data/`, so database writes no longer reload the page.

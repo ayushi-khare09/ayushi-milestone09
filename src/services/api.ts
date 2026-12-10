@@ -7,7 +7,7 @@
 import { assessSkills } from '../lib/skills'
 import { runProjectAnalysis } from '../agents/engine'
 import { load, newId, remove, save } from '../lib/storage'
-import type { FacultyInsight, FacultyMember, FacultyNote, FacultyNotification, FacultyProfile, FacultyProjectView, GalleryImage, MentorMessage, MentorSummary, MilestoneProgress, MilestoneStatus, NewProjectIdea, PipelineRun, Proficiency, ProjectIdea, ProjectReport, StudentProfile, WorkspaceResult, YouTubeVideo } from '../types/models'
+import type { FacultyInsight, FacultyMember, FacultyNote, FacultyNotification, FacultyProfile, FacultyProjectView, GalleryImage, MentorMessage, MentorSummary, MilestoneProgress, MilestoneStatus, NewProjectIdea, PipelineRun, Proficiency, ProjectIdea, ProjectReport, StudentFacultyNotification, StudentProfile, WorkspaceResult, YouTubeVideo } from '../types/models'
 import type { QuizQuestion } from '../lib/questionBank'
 import { completeDemoRun, deleteDemoRuns, getDemoRun, storeDemoRun, triggerDemoRun } from './demoPipeline'
 import { buildLocalMentorReply } from '../lib/mentor'
@@ -65,14 +65,30 @@ const requireFaculty = () => {
   return session.user
 }
 
+const requireStudent = () => {
+  const session = getSession()
+  if (!session) throw new ApiError('Please sign in to continue.', 401)
+  if (session.user.role !== 'student') throw new ApiError('Only student accounts can open student notifications.', 403)
+  return session.user
+}
+
 // ── Demo faculty mentors: same rules as the server, kept in this browser. ──
 type Assignment = { facultyId: string; method: 'auto' | 'manual'; assignedAt: string }
 const ASSIGNMENTS_KEY = 'mentor-assignments'
+const studentNotificationsKey = (studentId: string) => `student-faculty-messages:${studentId}`
+const readStudentNotifications = (studentId: string) => load<StudentFacultyNotification[]>(studentNotificationsKey(studentId), [])
 
 function demoMembers(assignments: Record<string, Assignment>): FacultyMember[] {
-  const counts = new Map<string, number>()
-  for (const item of Object.values(assignments)) counts.set(item.facultyId, (counts.get(item.facultyId) ?? 0) + 1)
-  return demoFacultyAccounts().map(member => ({ ...member, load: counts.get(member.id) ?? 0 }))
+  const studentByProject = new Map(demoStudentAccounts().flatMap(account => readProjects(account.id).map(project => [project.id, project.studentId] as const)))
+  const studentsByFaculty = new Map<string, Set<string>>()
+  for (const [projectId, assignment] of Object.entries(assignments)) {
+    const studentId = studentByProject.get(projectId)
+    if (!studentId) continue
+    const students = studentsByFaculty.get(assignment.facultyId) ?? new Set<string>()
+    students.add(studentId)
+    studentsByFaculty.set(assignment.facultyId, students)
+  }
+  return demoFacultyAccounts().map(member => ({ ...member, load: studentsByFaculty.get(member.id)?.size ?? 0 }))
 }
 
 /** Gives every demo project without a mentor to the best faculty member, oldest project first. */
@@ -88,22 +104,29 @@ function demoAssignments(): Record<string, Assignment> {
   for (const project of projects) if (saved[project.id] && facultyIds.has(saved[project.id].facultyId)) assignments[project.id] = saved[project.id]
   for (const project of projects) {
     if (assignments[project.id]) continue
-    const mentor = pickMentor(demoMembers(assignments), project.domain, project.department)
+    const alreadySupervisesStudent = new Set(projects
+      .filter(other => other.studentId === project.studentId)
+      .map(other => assignments[other.id]?.facultyId)
+      .filter((facultyId): facultyId is string => Boolean(facultyId)))
+    const candidates = demoMembers(assignments).map(member => alreadySupervisesStudent.has(member.id) ? { ...member, load: member.load - 1 } : member)
+    const mentor = pickMentor(candidates, project.domain, project.department)
     if (mentor) assignments[project.id] = { facultyId: mentor.id, method: 'auto', assignedAt: new Date().toISOString() }
   }
   if (JSON.stringify(assignments) !== JSON.stringify(saved)) save(ASSIGNMENTS_KEY, assignments)
   return assignments
 }
 
-/** Demo mode: tells the assigned mentor (or, without one, every faculty member) about a new project. Once per project. */
-function demoNotifyNewProject(project: ProjectIdea, studentName: string) {
+/** Demo mode: stores activity for its assigned mentor, once per source event. */
+function demoNotify(project: ProjectIdea, kind: FacultyNotification['kind'], eventId: string, detail: string, studentName: string) {
   const mentor = demoMentorOf(project.id)
-  const recipients = mentor ? [mentor.id] : demoFacultyAccounts().map(member => member.id)
-  for (const facultyId of recipients) {
-    const existing = readNotifications(facultyId)
-    if (existing.some(item => item.projectId === project.id)) continue
-    save(notificationsKey(facultyId), [{ id: newId('ntf'), kind: 'new-project' as const, projectId: project.id, projectTitle: project.title, studentId: project.studentId, studentName, createdAt: project.createdAt, read: false, readAt: null }, ...existing])
-  }
+  if (!mentor) return
+  const existing = readNotifications(mentor.id)
+  const id = `${kind}:${eventId}`
+  if (existing.some(item => item.id === id)) return
+  save(notificationsKey(mentor.id), [{
+    id, kind, detail, projectId: project.id, projectTitle: project.title, studentId: project.studentId,
+    studentName, createdAt: kind === 'new-project' ? project.createdAt : new Date().toISOString(), read: false, readAt: null,
+  }, ...existing])
 }
 
 const demoMentorOf = (projectId: string, assignments = demoAssignments()) => {
@@ -263,7 +286,7 @@ export const api = {
     save(notesKey(projectId), notes.filter(note => note.id !== noteId))
   },
 
-  /** Faculty: new-project notifications saved for you, newest first. They stay until the project is deleted. */
+  /** Faculty: persisted activity notifications saved for you, newest first. */
   async listFacultyNotifications(): Promise<FacultyNotification[]> {
     const faculty = requireFaculty()
     if (!isDemoMode) return http<FacultyNotification[]>('/faculty/notifications')
@@ -298,11 +321,19 @@ export const api = {
     if (!isDemoMode) {
       return http<MentorMessage>(`/faculty/projects/${encodeURIComponent(projectId)}/messages`, { method: 'POST', body: JSON.stringify({ text: clean }) })
     }
-    if (!demoFacultyProjects(false).some(view => view.project.id === projectId)) throw new ApiError('Project not found.', 404)
-    const message: MentorMessage = { id: newId('msg'), projectId, role: 'mentor', text: clean, createdAt: new Date().toISOString() }
+    const assignment = demoAssignments()[projectId]
+    if (!assignment) throw new ApiError('Project not found.', 404)
+    if (assignment.facultyId !== faculty.id) throw new ApiError('Only the assigned faculty mentor can message this student.', 403)
+    const projectView = demoFacultyProjects(false).find(view => view.project.id === projectId)
+    if (!projectView) throw new ApiError('Project not found.', 404)
+    const message: MentorMessage = { id: newId('msg'), projectId, role: 'mentor', text: clean, createdAt: new Date().toISOString(), senderName: faculty.name }
     save(`mentor:${projectId}`, [...load<MentorMessage[]>(`mentor:${projectId}`, []), message])
+    const notification: StudentFacultyNotification = {
+      id: newId('snt'), messageId: message.id, projectId, projectTitle: projectView.project.title,
+      message: clean, facultyName: faculty.name, createdAt: message.createdAt, read: false, readAt: null,
+    }
+    save(studentNotificationsKey(projectView.project.studentId), [notification, ...readStudentNotifications(projectView.project.studentId)])
     notifyDataChanged()
-    void faculty
     return message
   },
 
@@ -327,6 +358,24 @@ export const api = {
     return http<MentorMessage[]>(`/projects/${projectId}/mentor/messages`)
   },
 
+  /** Student: persisted faculty replies, newest first. */
+  async listStudentNotifications(): Promise<StudentFacultyNotification[]> {
+    const student = requireStudent()
+    if (!isDemoMode) return http<StudentFacultyNotification[]>('/students/notifications')
+    const projectIds = new Set(readProjects(student.id).map(project => project.id))
+    return readStudentNotifications(student.id).filter(item => projectIds.has(item.projectId))
+  },
+
+  async markStudentNotificationRead(notificationId: string): Promise<void> {
+    const student = requireStudent()
+    if (!isDemoMode) {
+      await http<{ id: string; read: boolean }>(`/students/notifications/${encodeURIComponent(notificationId)}/read`, { method: 'POST' })
+      return
+    }
+    save(studentNotificationsKey(student.id), readStudentNotifications(student.id).map(item =>
+      item.id === notificationId && !item.read ? { ...item, read: true, readAt: new Date().toISOString() } : item))
+  },
+
   /** Send a mentor message */
   async sendMentorMessage(projectId: string, text: string): Promise<{ studentMessage: MentorMessage; mentorReply: MentorMessage }> {
     if (isDemoMode) {
@@ -340,6 +389,8 @@ export const api = {
       const results = run?.results ? { ...run.results, plan: { ...run.results.plan, milestones: adjustPlanForProgress(run.results.plan, saved).milestones } } : undefined
       const mentorReply: MentorMessage = { id: newId('msg'), projectId, role: 'mentor', text: buildLocalMentorReply(text, project, results, { history: messages, profile: api.getProfile() }), createdAt: new Date().toISOString() }
       save(`mentor:${projectId}`, [...messages, studentMessage, mentorReply])
+      const profile = api.getProfile()
+      demoNotify(project, 'student-doubt', studentMessage.id, text, getSession()?.user.name ?? profile?.name ?? 'Student')
       return { studentMessage, mentorReply }
     }
     return http<{ studentMessage: MentorMessage; mentorReply: MentorMessage }>(`/projects/${projectId}/mentor/messages`, { method: 'POST', body: JSON.stringify({ text }) })
@@ -490,6 +541,7 @@ export const api = {
     const updatedProgress = [...current.filter(item => item.week !== week), progress].sort((a, b) => a.week - b.week)
     save(milestoneKey(uid, projectId), updatedProgress)
     const project = readProjects(uid).find(item => item.id === projectId)
+    if (project) demoNotify(project, 'milestone-update', newId('evt'), `Week ${week} is now ${status}.`, getSession()?.user.name ?? api.getProfile()?.name ?? 'Student')
     if (!project?.latestRunId) return { progress, adjustmentUnavailable: 'Complete an initial project analysis before the planner can adjust your plan.' }
     const run = getDemoRun(project.latestRunId)
     if (!run?.results) return { progress, adjustmentUnavailable: 'Complete an initial project analysis before the planner can adjust your plan.' }
@@ -530,7 +582,7 @@ export const api = {
     const run = triggerDemoRun(project)
     const stored = { ...project, latestRunId: run.id }
     cacheProject(uid, stored)
-    demoNotifyNewProject(stored, getSession()?.user.name ?? profile.name)
+    demoNotify(stored, 'new-project', stored.id, '', getSession()?.user.name ?? profile.name)
     void completeDemoRun(project, profile, run.id)
     return { project: stored, run }
   },

@@ -12,7 +12,7 @@ import {
 import { useAuth } from '../auth/AuthContext'
 import { SpecializationChips } from '../components/SpecializationChips'
 import { PageLoading, errorMessage } from '../components/ui'
-import { DEFAULT_CAPACITY, specializationLabel } from '../lib/mentorAssignment'
+import { DEFAULT_CAPACITY, MAX_CAPACITY, specializationLabel } from '../lib/mentorAssignment'
 import { BRANCH_SUGGESTIONS } from '../lib/skills'
 import { projectHealth, HEALTH_LABEL, type HealthStatus, type ProjectHealth } from '../lib/health'
 import { filterFacultyRows, filterOptions, hasFilters, type FacultyFilters, type StatusFilter } from '../lib/facultyFilters'
@@ -75,7 +75,7 @@ export default function FacultyDashboard() {
   const [loginPopup, setLoginPopup] = useState(false)
   const [notificationOverrides, setNotificationOverrides] = useState<Record<string, NotificationOverride>>(() =>
     user ? load<Record<string, NotificationOverride>>(notificationStateKey(user.id), {}) : {})
-  // New-project notifications are saved on the server, so they are waiting even if you were offline.
+  // Notifications are saved on the server, so they are waiting even if you were offline.
   const [serverNotifications, setServerNotifications] = useState<FacultyNotification[]>([])
 
   useEffect(() => {
@@ -110,32 +110,18 @@ export default function FacultyDashboard() {
     const created: FacultyRequest[] = serverNotifications.map(item => ({
       id: item.id, projectId: item.projectId, studentId: item.studentId,
       studentName: item.studentName, projectTitle: item.projectTitle,
-      category: 'new-project', message: `${item.studentName} created a new project: “${item.projectTitle}”.`,
-      priority: 'medium', createdAt: item.createdAt, read: item.read,
+      category: item.kind === 'new-project' ? 'new-project' : item.kind === 'student-doubt' ? 'doubt' : 'update',
+      message: item.kind === 'new-project' ? `${item.studentName} created a new project: “${item.projectTitle}”.`
+        : item.kind === 'student-doubt' ? `${item.studentName} requested help: ${item.detail}`
+          : `${item.studentName} updated a milestone: ${item.detail}`,
+      priority: item.kind === 'student-doubt' ? 'high' : item.kind === 'new-project' ? 'medium' : 'low',
+      createdAt: item.createdAt, read: item.read,
       dismissed: Boolean(notificationOverrides[item.id]?.dismissed),
     }))
-    const activity: FacultyRequest[] = allRows
-      .filter(row => row.mentor?.id === user?.id)
-      .filter(row => row.lastMessageAt || row.lastCheckInAt)
-      .map(row => {
-        const at = row.lastCheckInAt || row.lastMessageAt || row.project.createdAt
-        const category: FacultyRequest['category'] = row.lastCheckInAt ? 'update' : 'message'
-        const override = notificationOverrides[`n-${row.project.id}`] ?? {}
-        return {
-          id: `n-${row.project.id}`, projectId: row.project.id, studentId: row.student.id,
-          studentName: row.student.name, projectTitle: row.project.title,
-          category, message: category === 'update'
-            ? `${row.student.name} submitted a recent progress check-in.`
-            : `${row.student.name} sent a project message and may need a reply.`,
-          priority: (row.health.status === 'at-risk' ? 'high' : row.health.status === 'needs-attention' ? 'medium' : 'low') as FacultyRequest['priority'],
-          // Activity newer than the moment it was marked read counts as unread again.
-          createdAt: at, read: Boolean(override.read) && (!override.readAt || override.readAt >= at), dismissed: Boolean(override.dismissed),
-        }
-      })
-    return [...created, ...activity]
+    return created
       .filter(item => !item.dismissed)
       .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
-  }, [allRows, notificationOverrides, serverNotifications, user?.id])
+  }, [notificationOverrides, serverNotifications])
 
   const unread = notifications.filter(item => !item.read)
   // One key per sign-in: the popup greets every new session, but does not reopen on each page visit.
@@ -714,6 +700,6 @@ function MentorProfileBar({ me, count, onSaved }: { me: FacultyMember; count: nu
     } catch (e) { setError(errorMessage(e)) } finally { setSaving(false) }
   }
 
-  if (!editing) return <p className="mentor-profile"><span><b>Department:</b> {me.department}</span><span><b>Your areas:</b> {me.specializations.map(specializationLabel).join(', ')}</span><span><b>{count}</b> of {me.capacity} students</span><button type="button" className="link-button" onClick={() => setEditing(true)}><Pencil size={13} /> Change</button></p>
-  return <section className="panel mentor-profile-form" aria-labelledby="mentor-areas"><h2 id="mentor-areas">{needsAreas ? 'Set your department and areas' : 'Your department, areas and student limit'}</h2><p className="field-hint">Projects are assigned by department, specialization and available capacity.</p>{me.department ? <p className="field-hint department-locked"><b>Department:</b> {me.department}. It is set at sign-up and cannot be changed.</p> : <label className="capacity-field department-field">Your department<input type="text" list="department-suggestions" value={department} onChange={event => setDepartment(event.target.value)} /><datalist id="department-suggestions">{BRANCH_SUGGESTIONS.map(name => <option key={name} value={name} />)}</datalist></label>}<SpecializationChips value={areas} onChange={setAreas} /><label className="capacity-field">Most students you can mentor<input type="number" min={1} max={60} value={capacity} onChange={event => setCapacity(event.target.value)} /></label>{error && <p className="form-error" role="alert">{error}</p>}<div className="mentor-profile-actions"><button type="button" className="button button-primary button-small" onClick={saveProfile} disabled={saving || !areas.length || (!me.department && department.trim().length < 2)}>{saving ? 'Saving…' : 'Save'}</button>{!needsAreas && <button type="button" className="button button-ghost button-small" onClick={() => setEditing(false)}>Cancel</button>}</div></section>
+  if (!editing) return <p className="mentor-profile"><span><b>Department:</b> {me.department}</span><span><b>Your areas:</b> {me.specializations.map(specializationLabel).join(', ')}</span>  <span><b>{count}</b> of {me.capacity} students</span><button type="button" className="link-button" onClick={() => setEditing(true)}><Pencil size={13} /> Change</button></p>
+  return <section className="panel mentor-profile-form" aria-labelledby="mentor-areas"><h2 id="mentor-areas">{needsAreas ? 'Set your department and areas' : 'Your department, areas and student limit'}</h2><p className="field-hint">Projects are assigned by department, specialization and available capacity.</p>{me.department ? <p className="field-hint department-locked"><b>Department:</b> {me.department}. It is set at sign-up and cannot be changed.</p> : <label className="capacity-field department-field">Your department<input type="text" list="department-suggestions" value={department} onChange={event => setDepartment(event.target.value)} /><datalist id="department-suggestions">{BRANCH_SUGGESTIONS.map(name => <option key={name} value={name} />)}</datalist></label>}<SpecializationChips value={areas} onChange={setAreas} /><label className="capacity-field">Most students you can mentor<input type="number" min={1} max={MAX_CAPACITY} value={capacity} onChange={event => setCapacity(event.target.value)} /></label>{error && <p className="form-error" role="alert">{error}</p>}<div className="mentor-profile-actions"><button type="button" className="button button-primary button-small" onClick={saveProfile} disabled={saving || !areas.length || (!me.department && department.trim().length < 2)}>{saving ? 'Saving…' : 'Save'}</button>{!needsAreas && <button type="button" className="button button-ghost button-small" onClick={() => setEditing(false)}>Cancel</button>}</div></section>
 }

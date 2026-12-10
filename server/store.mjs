@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
-import { createHash, createHmac, randomBytes, scrypt as scryptCb, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, randomUUID, scrypt as scryptCb, timingSafeEqual } from 'node:crypto'
 import { promisify } from 'node:util'
 import { mkdirSync } from 'node:fs'
 import { dirname, isAbsolute, resolve } from 'node:path'
@@ -13,6 +13,7 @@ mkdirSync(dirname(databasePath), { recursive: true })
 export const db = new DatabaseSync(databasePath)
 
 db.exec(`PRAGMA journal_mode = WAL;
+PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created_at TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'student' CHECK(role IN ('student','faculty')));
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL);
@@ -23,16 +24,42 @@ CREATE TABLE IF NOT EXISTS milestone_progress(project_id TEXT NOT NULL REFERENCE
 CREATE TABLE IF NOT EXISTS mentor_messages(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, role TEXT NOT NULL CHECK(role IN ('student','mentor')), text TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL CHECK(kind IN ('synopsis','methodology','progress','final')), content TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS mentor_summaries(project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, data TEXT NOT NULL, created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS faculty_profiles(user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, specializations TEXT NOT NULL DEFAULT '[]', capacity INTEGER NOT NULL DEFAULT 15);
+CREATE TABLE IF NOT EXISTS faculty_profiles(user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, specializations TEXT NOT NULL DEFAULT '[]', capacity INTEGER NOT NULL DEFAULT 50 CHECK(capacity BETWEEN 1 AND 50));
 CREATE TABLE IF NOT EXISTS project_mentors(project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, faculty_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, method TEXT NOT NULL CHECK(method IN ('auto','manual')), assigned_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS faculty_notes(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, faculty_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, text TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS password_resets(id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL, used_at INTEGER, created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS faculty_notifications(id TEXT PRIMARY KEY, faculty_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, created_at TEXT NOT NULL, read_at TEXT, UNIQUE(faculty_id, project_id, kind));
+CREATE TABLE IF NOT EXISTS faculty_notifications(id TEXT PRIMARY KEY, faculty_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, event_key TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, read_at TEXT, UNIQUE(faculty_id, event_key));
+CREATE TABLE IF NOT EXISTS student_notifications(id TEXT PRIMARY KEY, student_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, message_id TEXT NOT NULL UNIQUE REFERENCES mentor_messages(id) ON DELETE CASCADE, faculty_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at TEXT NOT NULL, read_at TEXT);
 CREATE INDEX IF NOT EXISTS ix_faculty_notifications_faculty ON faculty_notifications(faculty_id, created_at);
+CREATE INDEX IF NOT EXISTS ix_student_notifications_student ON student_notifications(student_id, created_at);
 CREATE INDEX IF NOT EXISTS ix_projects_student ON projects(student_id);
 CREATE INDEX IF NOT EXISTS ix_runs_project ON runs(project_id);
 CREATE INDEX IF NOT EXISTS ix_mentor_messages_project ON mentor_messages(project_id, created_at);
 CREATE INDEX IF NOT EXISTS ix_reports_project ON reports(project_id, created_at);`)
+
+const notificationColumns = db.prepare('PRAGMA table_info(faculty_notifications)').all().map(column => column.name)
+if (!notificationColumns.includes('event_key')) {
+  db.exec(`PRAGMA foreign_keys=OFF;
+    BEGIN IMMEDIATE;
+    CREATE TABLE faculty_notifications_v2(
+      id TEXT PRIMARY KEY,
+      faculty_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL,
+      event_key TEXT NOT NULL,
+      detail TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      read_at TEXT,
+      UNIQUE(faculty_id,event_key)
+    );
+    INSERT INTO faculty_notifications_v2(id,faculty_id,project_id,kind,event_key,detail,created_at,read_at)
+      SELECT id,faculty_id,project_id,kind,kind||':'||project_id,'',created_at,read_at FROM faculty_notifications;
+    DROP TABLE faculty_notifications;
+    ALTER TABLE faculty_notifications_v2 RENAME TO faculty_notifications;
+    CREATE INDEX IF NOT EXISTS ix_faculty_notifications_faculty ON faculty_notifications(faculty_id, created_at);
+    COMMIT;
+    PRAGMA foreign_keys=ON;`)
+}
 
 const reportsSchema = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='reports'").get()?.sql ?? ''
 if (!reportsSchema.includes("'methodology'")) {
@@ -61,9 +88,37 @@ if (!userColumns.includes('role')) db.exec("ALTER TABLE users ADD COLUMN role TE
 // Databases from before departments existed get the column; old faculty ask to set it on their dashboard.
 const facultyColumns = db.prepare('PRAGMA table_info(faculty_profiles)').all().map((column) => column.name)
 if (!facultyColumns.includes('department')) db.exec("ALTER TABLE faculty_profiles ADD COLUMN department TEXT NOT NULL DEFAULT ''")
+const facultyProfileSchema = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='faculty_profiles'").get()?.sql ?? ''
+if (!facultyProfileSchema.includes('CHECK(capacity BETWEEN 1 AND 50)')) {
+  db.exec(`PRAGMA foreign_keys=OFF;
+    BEGIN IMMEDIATE;
+    CREATE TABLE faculty_profiles_v2(
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      specializations TEXT NOT NULL DEFAULT '[]',
+      capacity INTEGER NOT NULL DEFAULT 50 CHECK(capacity BETWEEN 1 AND 50),
+      department TEXT NOT NULL DEFAULT ''
+    );
+    INSERT INTO faculty_profiles_v2(user_id,specializations,capacity,department)
+      SELECT user_id,specializations,MIN(50,MAX(1,capacity)),department FROM faculty_profiles;
+    DROP TABLE faculty_profiles;
+    ALTER TABLE faculty_profiles_v2 RENAME TO faculty_profiles;
+    COMMIT;
+    PRAGMA foreign_keys=ON;`)
+}
 
 const now = () => new Date().toISOString()
 const id = (prefix) => `${prefix}_${randomBytes(16).toString('hex')}`
+function withImmediateTransaction(operation) {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const result = operation()
+    db.exec('COMMIT')
+    return result
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+}
 const tokenSecret = process.env.JWT_SECRET
 if (!tokenSecret) throw new Error('Set JWT_SECRET in the backend .env before starting the server.')
 const secret = tokenSecret
@@ -135,7 +190,15 @@ export function saveProfile(user, data) {
 }
 export function getProfile(user) { const row = db.prepare('SELECT data FROM profiles WHERE user_id=?').get(user.id); return row ? JSON.parse(row.data) : null }
 export function ownsProfile(user, studentId) { return db.prepare('SELECT id FROM profiles WHERE id=? AND user_id=?').get(studentId, user.id) }
-export function createProject(data) { const project = { ...data, id: id('prj'), createdAt: now() }; db.prepare('INSERT INTO projects VALUES(?,?,?,?)').run(project.id, project.studentId, JSON.stringify(project), project.createdAt); return project }
+export function createProject(data) {
+  return withImmediateTransaction(() => {
+    const project = { ...data, id: id('prj'), createdAt: now() }
+    db.prepare('INSERT INTO projects VALUES(?,?,?,?)').run(project.id, project.studentId, JSON.stringify(project), project.createdAt)
+    assignMentorLocked(project)
+    notifyNewProject(project)
+    return project
+  })
+}
 export function getProject(user, projectId) { const row = db.prepare('SELECT p.data FROM projects p JOIN profiles s ON s.id=p.student_id WHERE p.id=? AND s.user_id=?').get(projectId,user.id); return row ? JSON.parse(row.data) : null }
 /** The student's own project with the name of its faculty mentor, for the project page. */
 export function getProjectWithMentor(user, projectId) { const project = getProject(user, projectId); return project ? { ...project, mentorName: getMentor(projectId)?.name ?? null } : null }
@@ -143,9 +206,14 @@ export function getMilestoneProgress(user, projectId) {
   return db.prepare('SELECT mp.week,mp.status,mp.updated_at AS updatedAt FROM milestone_progress mp JOIN projects p ON p.id=mp.project_id JOIN profiles s ON s.id=p.student_id WHERE mp.project_id=? AND s.user_id=? ORDER BY mp.week').all(projectId,user.id)
 }
 export function setMilestoneProgress(user, projectId, week, status) {
-  db.prepare(`INSERT INTO milestone_progress(project_id,week,status,updated_at) VALUES(?,?,?,?)
-    ON CONFLICT(project_id,week) DO UPDATE SET status=excluded.status,updated_at=excluded.updated_at`).run(projectId,week,status,now())
-  return { week, status, updatedAt: now() }
+  return withImmediateTransaction(() => {
+    const previous = db.prepare('SELECT status FROM milestone_progress WHERE project_id=? AND week=?').get(projectId, week)?.status
+    const updatedAt = now()
+    db.prepare(`INSERT INTO milestone_progress(project_id,week,status,updated_at) VALUES(?,?,?,?)
+      ON CONFLICT(project_id,week) DO UPDATE SET status=excluded.status,updated_at=excluded.updated_at`).run(projectId,week,status,updatedAt)
+    if (previous !== status) notifyFacultyEvent(projectId, 'milestone-update', randomUUID(), `Week ${week} is now ${status}.`, updatedAt)
+    return { week, status, updatedAt }
+  })
 }
 export function setLatestRun(projectId, runId) { const row=db.prepare('SELECT data FROM projects WHERE id=?').get(projectId); if(row){const project=JSON.parse(row.data);project.latestRunId=runId;db.prepare('UPDATE projects SET data=? WHERE id=?').run(JSON.stringify(project),projectId)} }
 /** Point at a new blueprint only after it completed, and never let an older concurrent run replace a newer result. */
@@ -182,25 +250,57 @@ export function deleteProject(user, projectId) { return db.prepare('DELETE FROM 
 export function saveMentorMessage(user, projectId, role, text) {
   const project = getProject(user, projectId)
   if (!project) throw Object.assign(new Error('Project not found.'), { status: 404 })
-  const message = { id: id('msg'), projectId, role, text, createdAt: now() }
-  db.prepare('INSERT INTO mentor_messages(id, project_id, role, text, created_at) VALUES(?, ?, ?, ?, ?)')
-    .run(message.id, message.projectId, message.role, message.text, message.createdAt)
-  return message
+  return withImmediateTransaction(() => {
+    const message = { id: id('msg'), projectId, role, text, createdAt: now() }
+    db.prepare('INSERT INTO mentor_messages(id, project_id, role, text, created_at) VALUES(?, ?, ?, ?, ?)')
+      .run(message.id, message.projectId, message.role, message.text, message.createdAt)
+    if (role === 'student') notifyFacultyEvent(projectId, 'student-doubt', message.id, text, message.createdAt)
+    return message
+  })
 }
 
-export function saveFacultyMentorMessage(projectId, text) {
-  if (!db.prepare('SELECT id FROM projects WHERE id=?').get(projectId)) throw Object.assign(new Error('Project not found.'), { status: 404 })
-  const message = { id: id('msg'), projectId, role: 'mentor', text, createdAt: now() }
-  db.prepare('INSERT INTO mentor_messages(id, project_id, role, text, created_at) VALUES(?, ?, ?, ?, ?)')
-    .run(message.id, message.projectId, message.role, message.text, message.createdAt)
-  return message
+export function saveFacultyMentorMessage(projectId, faculty, text) {
+  return withImmediateTransaction(() => {
+    const project = db.prepare('SELECT student_id AS studentId FROM projects WHERE id=?').get(projectId)
+    if (!project) throw Object.assign(new Error('Project not found.'), { status: 404 })
+    if (getMentor(projectId)?.id !== faculty.id) throw Object.assign(new Error('Only the assigned faculty mentor can message this student.'), { status: 403 })
+    const message = { id: id('msg'), projectId, role: 'mentor', text, createdAt: now(), senderName: faculty.name }
+    db.prepare('INSERT INTO mentor_messages(id, project_id, role, text, created_at) VALUES(?, ?, ?, ?, ?)')
+      .run(message.id, message.projectId, message.role, message.text, message.createdAt)
+    db.prepare('INSERT INTO student_notifications(id,student_id,project_id,message_id,faculty_id,created_at) VALUES(?,?,?,?,?,?)')
+      .run(id('snt'), project.studentId, projectId, message.id, faculty.id, message.createdAt)
+    return message
+  })
 }
 
 export function getMentorMessages(user, projectId) {
   const project = getProject(user, projectId)
   if (!project) throw Object.assign(new Error('Project not found.'), { status: 404 })
-  return db.prepare('SELECT id, project_id AS projectId, role, text, created_at AS createdAt FROM mentor_messages WHERE project_id = ? ORDER BY created_at ASC')
+  return db.prepare(`SELECT m.id, m.project_id AS projectId, m.role, m.text, m.created_at AS createdAt, f.name AS senderName
+    FROM mentor_messages m LEFT JOIN student_notifications n ON n.message_id=m.id
+    LEFT JOIN users f ON f.id=n.faculty_id WHERE m.project_id=? ORDER BY m.created_at ASC`)
     .all(projectId)
+}
+
+export function listStudentNotifications(user, limit = 50) {
+  return db.prepare(`SELECT n.id, n.message_id AS messageId, n.project_id AS projectId, n.created_at AS createdAt,
+      n.read_at AS readAt, m.text AS message, f.name AS facultyName, p.data AS project
+    FROM student_notifications n JOIN profiles s ON s.id=n.student_id JOIN projects p ON p.id=n.project_id
+    JOIN mentor_messages m ON m.id=n.message_id JOIN users f ON f.id=n.faculty_id
+    WHERE s.user_id=? ORDER BY n.created_at DESC, n.rowid DESC LIMIT ?`).all(user.id, limit)
+    .map(row => ({
+      id: row.id, messageId: row.messageId, projectId: row.projectId, projectTitle: JSON.parse(row.project).title,
+      message: row.message, facultyName: row.facultyName, createdAt: row.createdAt,
+      read: Boolean(row.readAt), readAt: row.readAt ?? null,
+    }))
+}
+
+export function markStudentNotificationRead(user, notificationId) {
+  const found = db.prepare(`SELECT n.id FROM student_notifications n JOIN profiles s ON s.id=n.student_id
+    WHERE n.id=? AND s.user_id=?`).get(notificationId, user.id)
+  if (!found) return false
+  db.prepare('UPDATE student_notifications SET read_at=COALESCE(read_at, ?) WHERE id=?').run(now(), notificationId)
+  return true
 }
 
 export function saveReport(user, projectId, kind, content) {
@@ -302,11 +402,11 @@ export function deleteFacultyNote(projectId, noteId, facultyId) {
 
 // ── Faculty mentors: each project gets one faculty mentor, matched by specialization with an equal load. ──
 // The same rules as pickMentor() in src/lib/mentorAssignment.ts.
-export const DEFAULT_CAPACITY = 15
+export const DEFAULT_CAPACITY = 50
 
 export function facultyMembers() {
   return db.prepare(`SELECT u.id, u.name, u.created_at AS createdAt, COALESCE(f.specializations,'[]') AS specializations, COALESCE(f.capacity,${DEFAULT_CAPACITY}) AS capacity, COALESCE(f.department,'') AS department,
-    (SELECT COUNT(*) FROM project_mentors m WHERE m.faculty_id=u.id) AS load
+    (SELECT COUNT(DISTINCT p.student_id) FROM project_mentors m JOIN projects p ON p.id=m.project_id WHERE m.faculty_id=u.id) AS load
     FROM users u LEFT JOIN faculty_profiles f ON f.user_id=u.id WHERE u.role='faculty' ORDER BY u.created_at`).all()
     .map(row => ({ id: row.id, name: row.name, createdAt: row.createdAt, specializations: JSON.parse(row.specializations), capacity: Number(row.capacity), department: row.department, load: Number(row.load) }))
 }
@@ -338,20 +438,39 @@ export function getMentor(projectId) {
   return db.prepare('SELECT u.id, u.name FROM project_mentors m JOIN users u ON u.id=m.faculty_id WHERE m.project_id=?').get(projectId) ?? null
 }
 
-export function setMentor(projectId, facultyId, method = 'manual') {
+function setMentorLocked(projectId, facultyId, method = 'manual') {
+  const project = db.prepare('SELECT id,student_id AS studentId FROM projects WHERE id=?').get(projectId)
+  if (!project) throw Object.assign(new Error('Project not found.'), { status: 404 })
+  const target = getFacultyProfile(facultyId)
+  if (!target) throw Object.assign(new Error('Faculty member not found.'), { status: 404 })
+  const current = getMentor(projectId)
+  const alreadySupervisesStudent = db.prepare(`SELECT 1 FROM project_mentors m JOIN projects p ON p.id=m.project_id
+    WHERE m.faculty_id=? AND p.student_id=? AND p.id<>? LIMIT 1`).get(facultyId, project.studentId, projectId)
+  if (current?.id !== facultyId && !alreadySupervisesStudent && target.load >= target.capacity) throw Object.assign(new Error('This faculty member has reached their student capacity.'), { status: 409 })
   db.prepare('INSERT INTO project_mentors(project_id,faculty_id,method,assigned_at) VALUES(?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET faculty_id=excluded.faculty_id,method=excluded.method,assigned_at=excluded.assigned_at')
     .run(projectId, facultyId, method, now())
   return getMentor(projectId)
 }
 
-/** Gives a project without a mentor to the best faculty member. Returns the mentor, or null when there is no faculty. */
-export function assignMentor(project) {
+export function setMentor(projectId, facultyId, method = 'manual') {
+  return withImmediateTransaction(() => setMentorLocked(projectId, facultyId, method))
+}
+
+function assignMentorLocked(project) {
   const current = getMentor(project.id)
   if (current) return current
   const row = db.prepare('SELECT data FROM profiles WHERE id=?').get(project.studentId)
   const profile = row ? JSON.parse(row.data) : null
-  const mentor = pickMentor(facultyMembers(), project.domain, profile?.branch || profile?.course)
-  return mentor ? setMentor(project.id, mentor.id, 'auto') : null
+  const alreadySupervisesStudent = new Set(db.prepare(`SELECT DISTINCT m.faculty_id AS facultyId FROM project_mentors m
+    JOIN projects p ON p.id=m.project_id WHERE p.student_id=?`).all(project.studentId).map(item => item.facultyId))
+  const candidates = facultyMembers().map(member => alreadySupervisesStudent.has(member.id) ? { ...member, load: member.load - 1 } : member)
+  const mentor = pickMentor(candidates, project.domain, profile?.branch || profile?.course)
+  return mentor ? setMentorLocked(project.id, mentor.id, 'auto') : null
+}
+
+/** Gives a project without a mentor to the best faculty member. Returns the mentor, or null when there is no faculty. */
+export function assignMentor(project) {
+  return withImmediateTransaction(() => assignMentorLocked(project))
 }
 
 /** Assigns every project that has no mentor yet, oldest first (for example after a faculty member signs up). */
@@ -394,28 +513,32 @@ export async function resetPasswordWithToken(token, password) {
   return db.prepare('SELECT id,email,role FROM users WHERE id=?').get(row.userId)
 }
 
-// ── Faculty notifications: one row per faculty member and new project, kept until the project is deleted. ──
+// ── Faculty notifications: one row per faculty member and source event, kept until the project is deleted. ──
+
+function notifyFacultyEvent(projectId, kind, eventId, detail, createdAt = now()) {
+  const mentor = getMentor(projectId)
+  if (!mentor) return false
+  const eventKey = `${kind}:${eventId}`
+  return db.prepare('INSERT OR IGNORE INTO faculty_notifications(id,faculty_id,project_id,kind,event_key,detail,created_at) VALUES(?,?,?,?,?,?,?)')
+    .run(id('ntf'), mentor.id, projectId, kind, eventKey, detail, createdAt).changes > 0
+}
 
 /**
- * Called once, when a student creates a project. The assigned mentor is told; a project without a
- * mentor is announced to every faculty member, because any of them may take the student.
- * The UNIQUE constraint means a project can never produce a second notification for the same person.
+ * Called when a student creates a project. Only its assigned mentor is notified.
+ * The event key prevents duplicate delivery for the same project event.
  */
 export function notifyNewProject(project) {
-  const mentor = getMentor(project.id)
-  const recipients = mentor ? [mentor.id] : db.prepare("SELECT id FROM users WHERE role='faculty'").all().map(row => row.id)
-  const insert = db.prepare("INSERT OR IGNORE INTO faculty_notifications(id,faculty_id,project_id,kind,created_at) VALUES(?,?,?,'new-project',?)")
-  for (const facultyId of recipients) insert.run(id('ntf'), facultyId, project.id, project.createdAt ?? now())
-  return recipients.length
+  return notifyFacultyEvent(project.id, 'new-project', project.id, '', project.createdAt ?? now())
 }
 
 export function listFacultyNotifications(facultyId, limit = 50) {
-  return db.prepare(`SELECT n.id, n.kind, n.project_id AS projectId, n.created_at AS createdAt, n.read_at AS readAt,
+  return db.prepare(`SELECT n.id, n.kind, n.detail, n.project_id AS projectId, n.created_at AS createdAt, n.read_at AS readAt,
       p.data AS project, s.id AS studentId, s.data AS profile, u.name AS studentName
     FROM faculty_notifications n
-    JOIN projects p ON p.id = n.project_id JOIN profiles s ON s.id = p.student_id JOIN users u ON u.id = s.user_id
+    JOIN projects p ON p.id = n.project_id JOIN project_mentors m ON m.project_id = n.project_id AND m.faculty_id = n.faculty_id
+    JOIN profiles s ON s.id = p.student_id JOIN users u ON u.id = s.user_id
     WHERE n.faculty_id = ? ORDER BY n.created_at DESC, n.rowid DESC LIMIT ?`).all(facultyId, limit)
-    .map(row => ({ id: row.id, kind: row.kind, projectId: row.projectId, projectTitle: JSON.parse(row.project).title, studentId: row.studentId, studentName: row.studentName || JSON.parse(row.profile).name, createdAt: row.createdAt, read: Boolean(row.readAt), readAt: row.readAt ?? null }))
+    .map(row => ({ id: row.id, kind: row.kind, detail: row.detail, projectId: row.projectId, projectTitle: JSON.parse(row.project).title, studentId: row.studentId, studentName: row.studentName || JSON.parse(row.profile).name, createdAt: row.createdAt, read: Boolean(row.readAt), readAt: row.readAt ?? null }))
 }
 
 /** Marks one notification read. Only its own recipient can do that. */

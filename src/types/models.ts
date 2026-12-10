@@ -268,6 +268,8 @@ export interface MentorMessage {
   role: 'student' | 'mentor'
   text: string
   createdAt: ISODate
+  /** Present when this mentor-role message was written by the assigned faculty member. */
+  senderName?: string | null
 }
 
 /** Module 7 — Documentation and Report Generation */
@@ -353,14 +355,28 @@ export interface FacultyInsight {
   source?: { kind: 'ai'; role?: string; provider?: string; model?: string; host?: string }
 }
 
-/** Saved on the server when a student creates a project; one per faculty member and project. */
+/** Saved for an assigned faculty member when their student creates or updates a project. */
 export interface FacultyNotification {
   id: string
-  kind: 'new-project'
+  kind: 'new-project' | 'milestone-update' | 'student-doubt'
+  detail: string
   projectId: string
   projectTitle: string
   studentId: string
   studentName: string
+  createdAt: ISODate
+  read: boolean
+  readAt?: ISODate | null
+}
+
+/** A persisted faculty reply waiting for the student to open their project conversation. */
+export interface StudentFacultyNotification {
+  id: string
+  messageId: string
+  projectId: string
+  projectTitle: string
+  message: string
+  facultyName: string
   createdAt: ISODate
   read: boolean
   readAt?: ISODate | null

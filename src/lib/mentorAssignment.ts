@@ -9,7 +9,8 @@ export const SPECIALIZATIONS: { id: ProjectDomain; label: string }[] = [
   { id: 'data', label: 'Data' },
   { id: 'other', label: 'Other' },
 ]
-export const DEFAULT_CAPACITY = 15
+export const DEFAULT_CAPACITY = 50
+export const MAX_CAPACITY = 50
 export const MAX_SPECIALIZATIONS = 3
 export const specializationLabel = (id: ProjectDomain) => SPECIALIZATIONS.find(item => item.id === id)?.label ?? id
 

@@ -8,7 +8,7 @@ import { useProjectSummaries, type ProjectSummary } from '../hooks/useProjectSum
 import { api, isDemoMode } from '../services/api'
 import { projectTypeLabel } from '../lib/skills'
 
-type ChatMessage = { id: string; role: 'student' | 'mentor'; text: string; createdAt: string }
+type ChatMessage = { id: string; role: 'student' | 'mentor'; text: string; createdAt: string; senderName?: string | null }
 const MAX_MESSAGE = 2000
 const newMessage = (role: ChatMessage['role'], text: string): ChatMessage => ({ id: `${Date.now()}-${Math.random().toString(36).slice(2)}`, role, text, createdAt: new Date().toISOString() })
 const timeLabel = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
@@ -68,9 +68,11 @@ export default function Mentor() {
 
   // Open the project named in the link (?project=…), otherwise the most recent one.
   useEffect(() => {
-    if (!projects || projectId) return
-    setProjectId(projects.find(item => item.id === params.get('project'))?.id ?? projects[0]?.id ?? '')
-  }, [projects])
+    if (!projects) return
+    const requestedProject = projects.find(item => item.id === params.get('project'))
+    if (requestedProject) setProjectId(requestedProject.id)
+    else if (!projectId) setProjectId(projects[0]?.id ?? '')
+  }, [projects, params, projectId])
 
   // Each project has its own conversation: switching project loads only that project's history.
   useEffect(() => {
@@ -88,10 +90,10 @@ export default function Mentor() {
     setHistoryLoading(true)
     api.getMentorMessages(project.id).catch(() => []).then(history => {
       if (cancelled) return
-      setMessages(history.map(m => ({ id: m.id, role: m.role, text: m.text, createdAt: m.createdAt })))
+      setMessages(history.map(m => ({ id: m.id, role: m.role, text: m.text, createdAt: m.createdAt, senderName: m.senderName })))
     }).finally(() => { if (!cancelled) setHistoryLoading(false) })
     return () => { cancelled = true }
-  }, [projectId])
+  }, [projectId, params])
 
   const scrollToEnd = (smooth = true) => {
     const box = messagesRef.current
@@ -199,6 +201,7 @@ export default function Mentor() {
                 <article className={`mentor-message ${message.role}${grouped ? ' grouped' : ''}`}>
                   {message.role === 'mentor' && <span className="mentor-message-avatar" aria-hidden="true">M</span>}
                   <div className="mentor-message-bubble">
+                    {message.role === 'mentor' && message.senderName && <span className="mentor-message-sender">{message.senderName} · Faculty</span>}
                     {message.role === 'mentor'
                       ? (typingId === message.id ? <TypedReply text={message.text} onDone={() => setTypingId(null)} onProgress={() => scrollToEnd(false)} /> : <Markdown text={message.text} />)
                       : <p>{message.text}</p>}

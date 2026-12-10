@@ -690,6 +690,131 @@ test('a project goes to a teacher from the same department as the student first'
   assert.equal(kept.capacity,5)
 })
 
+test('faculty can supervise 50 students, but concurrent project assignments and handoffs cannot exceed the limit',async()=>{
+  const department='Concurrency Systems'
+  const faculty=await (await request('/auth/register',{method:'POST',body:{
+    name:'Dr Capacity',email:'capacity-50@example.test',password:'SecurePass123',role:'faculty',facultyCode:FACULTY_CODE,
+    department,specializations:['web'],capacity:50,
+  }})).json()
+  const students=await Promise.all(Array.from({length:51},async(_,index)=>{
+    const name=`Capacity Student ${index+1}`
+    const session=await (await request('/auth/register',{method:'POST',body:{name,email:`capacity-student-${index+1}@example.test`,password:'SecurePass123'}})).json()
+    const profile=await (await request('/students',{method:'POST',token:session.token,body:{
+      name,course:department,branch:department,year:'2nd year',
+      skills:[{skill:'JavaScript',category:'programming',level:2,selfLevel:2}],priorProjects:'one',weeklyHours:8,
+      assessment:{score:55,level:'intermediate',strengths:['JavaScript'],growthAreas:[],verifiedShare:0,assessedAt:new Date().toISOString()},
+    }})).json()
+    return {session,profile}
+  }))
+  const create=index=>request('/projects',{method:'POST',token:students[index].session.token,body:{
+    studentId:students[index].profile.id,title:`Capacity project ${index+1}`,description:'A web application to record and review project capacity assignments for a small student group.',domain:'web',durationWeeks:6,
+  }})
+  const responses=await Promise.all(Array.from({length:51},(_,index)=>create(index)))
+  assert.ok(responses.every(response=>response.status===201))
+  const projects=await Promise.all(responses.map(response=>response.json()))
+  const details=await Promise.all(projects.map(project=>request(`/faculty/projects/${project.id}`,{token:faculty.token}).then(response=>response.json())))
+  assert.equal(details.filter(detail=>detail.mentor?.id===faculty.user.id).length,50)
+  const unassigned=details.find(detail=>!detail.mentor)
+  assert.ok(unassigned,'the 51st project must remain unassigned')
+  assert.equal((await (await request('/faculty/me',{token:faculty.token})).json()).load,50)
+  const alreadySupervised=details.findIndex(detail=>detail.mentor?.id===faculty.user.id)
+  const secondProject=await (await request('/projects',{method:'POST',token:students[alreadySupervised].session.token,body:{
+    studentId:students[alreadySupervised].profile.id,title:'Second capacity project',description:'A second web application project owned by a student already supervised by this faculty member.',domain:'web',durationWeeks:6,
+  }})).json()
+  assert.equal((await (await request(`/faculty/projects/${secondProject.id}`,{token:faculty.token})).json()).mentor.id,faculty.user.id)
+  assert.equal((await (await request('/faculty/me',{token:faculty.token})).json()).load,50)
+  assert.equal((await request(`/faculty/projects/${unassigned.project.id}/mentor`,{method:'PUT',token:faculty.token,body:{facultyId:faculty.user.id}})).status,409)
+  assert.equal((await request('/faculty/me',{method:'PUT',token:faculty.token,body:{specializations:['web'],capacity:51,department}})).status,422)
+})
+
+test('faculty notifications persist project, milestone and student-help events for only the assigned mentor',async()=>{
+  const department='Notification Systems'
+  const faculty=await (await request('/auth/register',{method:'POST',body:{
+    name:'Dr Notify',email:'notify@example.test',password:'SecurePass123',role:'faculty',facultyCode:FACULTY_CODE,
+    department,specializations:['web'],capacity:50,
+  }})).json()
+  const {student,project}=await createStudentProject('notify-student@example.test','Notifications project','web',department)
+  const other=await (await request('/auth/register',{method:'POST',body:{
+    name:'Dr Other',email:'notify-other@example.test',password:'SecurePass123',role:'faculty',facultyCode:FACULTY_CODE,
+    department:'Other Notifications',specializations:['web'],capacity:50,
+  }})).json()
+  const created=await (await request('/faculty/notifications',{token:faculty.token})).json()
+  assert.equal(created.length,1)
+  assert.equal(created[0].kind,'new-project')
+  assert.equal((await request('/faculty/notifications',{token:other.token}).then(response=>response.json())).length,0)
+  assert.equal((await request(`/faculty/notifications/${created[0].id}/read`,{method:'POST',token:other.token})).status,404)
+
+  assert.equal((await request(`/projects/${project.id}/milestones/1`,{method:'PUT',token:student.token,body:{status:'in-progress'}})).status,200)
+  assert.equal((await request(`/projects/${project.id}/milestones/1`,{method:'PUT',token:student.token,body:{status:'in-progress'}})).status,200)
+  providerMode='mentor'
+  try {
+    assert.equal((await request(`/projects/${project.id}/mentor/messages`,{method:'POST',token:student.token,body:{text:'I need help resolving my project login issue.'}})).status,201)
+  } finally { providerMode='invalid' }
+
+  const all=await (await request('/faculty/notifications',{token:faculty.token})).json()
+  assert.deepEqual(all.map(item=>item.kind).sort(),['milestone-update','new-project','student-doubt'])
+  assert.equal(all.find(item=>item.kind==='milestone-update').detail,'Week 1 is now in-progress.')
+  assert.match(all.find(item=>item.kind==='student-doubt').detail,/login issue/)
+  assert.equal((await request(`/faculty/notifications/${all[0].id}/read`,{method:'POST',token:faculty.token})).status,200)
+  assert.equal((await request('/faculty/notifications/read-all',{method:'POST',token:faculty.token})).status,200)
+  await request('/auth/logout',{method:'POST',token:faculty.token})
+  const signedIn=await (await request('/auth/login',{method:'POST',body:{email:'notify@example.test',password:'SecurePass123'}})).json()
+  const persisted=await (await request('/faculty/notifications',{token:signedIn.token})).json()
+  assert.equal(persisted.length,3)
+  assert.ok(persisted.every(item=>item.read))
+})
+
+test('faculty replies notify only their student and remain in the independent AI Mentor conversation',async()=>{
+  const department='Faculty Message Systems'
+  const faculty=await (await request('/auth/register',{method:'POST',body:{
+    name:'Dr Reply',email:'reply-faculty@example.test',password:'SecurePass123',role:'faculty',facultyCode:FACULTY_CODE,
+    department,specializations:['web'],capacity:50,
+  }})).json()
+  const {student,project}=await createStudentProject('reply-student@example.test','Faculty message project','web',department)
+  const unrelatedStudent=await (await request('/auth/register',{method:'POST',body:{
+    name:'Unrelated Student',email:'reply-unrelated@example.test',password:'SecurePass123',
+  }})).json()
+  const otherFaculty=await (await request('/auth/register',{method:'POST',body:{
+    name:'Dr Unassigned',email:'reply-other-faculty@example.test',password:'SecurePass123',role:'faculty',facultyCode:FACULTY_CODE,
+    department:'Another Department',specializations:['web'],capacity:50,
+  }})).json()
+  assert.equal((await (await request(`/faculty/projects/${project.id}`,{token:faculty.token})).json()).mentor.id,faculty.user.id)
+  assert.equal((await request('/students/notifications',{token:faculty.token})).status,403)
+  assert.equal((await request(`/faculty/projects/${project.id}/messages`,{method:'POST',token:otherFaculty.token,body:{text:'Unauthorized message'}})).status,403)
+
+  const sent=await request(`/faculty/projects/${project.id}/messages`,{method:'POST',token:faculty.token,body:{text:'Please bring your latest test results to our next meeting.'}})
+  assert.equal(sent.status,201)
+  const facultyMessage=await sent.json()
+  assert.equal(facultyMessage.senderName,faculty.user.name)
+
+  const notificationsResponse=await request('/students/notifications',{token:student.token})
+  assert.equal(notificationsResponse.status,200)
+  const notifications=await notificationsResponse.json()
+  assert.equal(notifications.length,1)
+  assert.equal(notifications[0].projectId,project.id)
+  assert.equal(notifications[0].facultyName,faculty.user.name)
+  assert.equal(notifications[0].message,facultyMessage.text)
+  assert.equal((await (await request('/students/notifications',{token:unrelatedStudent.token})).json()).length,0)
+  assert.equal((await request(`/students/notifications/${notifications[0].id}/read`,{method:'POST',token:unrelatedStudent.token})).status,404)
+
+  const history=await (await request(`/projects/${project.id}/mentor/messages`,{token:student.token})).json()
+  assert.equal(history[0].id,facultyMessage.id)
+  assert.equal(history[0].senderName,faculty.user.name)
+  providerMode='mentor'
+  try {
+    const aiReply=await request(`/projects/${project.id}/mentor/messages`,{method:'POST',token:student.token,body:{text:'How do I validate my tests before the meeting?'}})
+    assert.equal(aiReply.status,201)
+    assert.equal((await aiReply.json()).mentorReply.role,'mentor')
+  } finally { providerMode='invalid' }
+
+  assert.equal((await request(`/students/notifications/${notifications[0].id}/read`,{method:'POST',token:student.token})).status,200)
+  await request('/auth/logout',{method:'POST',token:student.token})
+  const signedIn=await (await request('/auth/login',{method:'POST',body:{email:'reply-student@example.test',password:'SecurePass123'}})).json()
+  const persisted=await (await request('/students/notifications',{token:signedIn.token})).json()
+  assert.equal(persisted.length,1)
+  assert.equal(persisted[0].read,true)
+})
+
 test('a backend without an LLM key supports labelled built-in analysis, workspace and mentor replies',async()=>{
   const fallbackFolder=await mkdtemp(join(tmpdir(),'projectmentor-no-llm-'))
   const port=await unusedPort()

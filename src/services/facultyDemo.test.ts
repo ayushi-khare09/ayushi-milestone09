@@ -71,20 +71,22 @@ describe('demo faculty accounts', { timeout: 20000 }, () => {
     await auth.signOut()
     const web = await auth.register({ name: 'Dr Web', email: 'web@example.test', password: 'Passw0rd!', role: 'faculty', facultyCode: DEMO_FACULTY_CODE, department: 'Computer Science and Engineering', specializations: ['web'], capacity: 1 })
     const mentors = Object.fromEntries((await api.listFacultyProjects()).map(view => [view.project.id, view.mentor?.name]))
-    // Waiting projects, oldest first: AI goes to Dr Ai, the first web project to Dr Web,
-    // and the second web project to Dr Ai because Dr Web is full (limit 1).
-    expect(mentors).toEqual({ prj_ai: 'Dr Ai', prj_web: 'Dr Web', prj_web2: 'Dr Ai' })
+    // Waiting projects, oldest first: AI goes to Dr Ai and web projects to Dr Web.
+    // Multiple projects from one student count as one faculty capacity slot.
+    expect(mentors).toEqual({ prj_ai: 'Dr Ai', prj_web: 'Dr Web', prj_web2: 'Dr Web' })
     expect(await api.getFacultyMe()).toMatchObject({ id: web.id, load: 1, capacity: 1 })
 
-    // Dr Ai hands the second web project to Dr Web; Dr Web cannot move a project that is not theirs.
+    // Dr Web cannot move Dr Ai's project. Dr Ai can hand it over even though Dr Web's
+    // capacity is full, because this student is already among Dr Web's supervised students.
+    await expect(api.setProjectMentor('prj_ai', web.id)).rejects.toMatchObject({ status: 403 })
     await auth.signOut()
     await auth.signIn({ email: 'ai@example.test', password: 'Passw0rd!' })
-    await api.setProjectMentor('prj_web2', web.id)
+    await api.setProjectMentor('prj_ai', web.id)
+    await expect(api.setProjectMentor('prj_ai', ai.id)).rejects.toMatchObject({ status: 403 })
     await auth.signOut()
     await auth.signIn({ email: 'web@example.test', password: 'Passw0rd!' })
-    await expect(api.setProjectMentor('prj_ai', web.id)).rejects.toMatchObject({ status: 403 })
-    expect(await api.getFacultyMe()).toMatchObject({ load: 2 })
-    expect(await api.updateFacultyMe({ department: 'Computer Science and Engineering', specializations: ['web', 'data'], capacity: 10 })).toMatchObject({ specializations: ['web', 'data'], capacity: 10, load: 2 })
+    expect(await api.getFacultyMe()).toMatchObject({ load: 1 })
+    expect(await api.updateFacultyMe({ department: 'Computer Science and Engineering', specializations: ['web', 'data'], capacity: 10 })).toMatchObject({ specializations: ['web', 'data'], capacity: 10, load: 1 })
     await expect(api.updateFacultyMe({ department: 'Computer Science and Engineering', specializations: [], capacity: 10 })).rejects.toMatchObject({ status: 422 })
 
     await auth.signOut()

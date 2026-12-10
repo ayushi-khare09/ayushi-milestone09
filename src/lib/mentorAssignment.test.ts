@@ -1,11 +1,18 @@
 import { describe, expect, it } from 'vitest'
-import { pickMentor, type MentorCandidate } from './mentorAssignment'
+import { DEFAULT_CAPACITY, MAX_CAPACITY, pickMentor, type MentorCandidate } from './mentorAssignment'
 import type { ProjectDomain } from '../types/models'
 
 const CSE = 'Computer Science and Engineering'
-const faculty = (id: string, specializations: ProjectDomain[], load: number, capacity = 15, createdAt = '2026-01-01', department = CSE): MentorCandidate => ({ id, createdAt, specializations, capacity, load, department })
+const faculty = (id: string, specializations: ProjectDomain[], load: number, capacity = DEFAULT_CAPACITY, createdAt = '2026-01-01', department = CSE): MentorCandidate => ({ id, createdAt, specializations, capacity, load, department })
 
 describe('pickMentor', () => {
+  it('uses the 50-student default and marks a full 50-student mentor unavailable', () => {
+    expect(DEFAULT_CAPACITY).toBe(50)
+    expect(MAX_CAPACITY).toBe(50)
+    expect(pickMentor([faculty('near-full', ['web'], 49)], 'web', CSE)?.id).toBe('near-full')
+    expect(pickMentor([faculty('full', ['web'], 50)], 'web', CSE)).toBeNull()
+  })
+
   it('1: same department and same area comes first, with the fewest students', () => {
     const list = [faculty('web-busy', ['web'], 8), faculty('ai', ['ai_ml'], 0), faculty('web-free', ['web', 'data'], 3)]
     expect(pickMentor(list, 'web', CSE)?.id).toBe('web-free')

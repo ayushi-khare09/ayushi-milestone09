@@ -7,7 +7,7 @@
  */
 import { load, newId, save } from '../lib/storage'
 import type { AuthSession, FacultyMember, FacultyProfile, ProjectDomain, User, UserRole } from '../types/models'
-import { DEFAULT_CAPACITY, MAX_SPECIALIZATIONS } from '../lib/mentorAssignment'
+import { DEFAULT_CAPACITY, MAX_CAPACITY, MAX_SPECIALIZATIONS } from '../lib/mentorAssignment'
 import { ApiError, http, isDemoMode } from './http'
 import { getSession, setSession } from './session'
 
@@ -35,13 +35,13 @@ export function saveDemoFacultyProfile(userId: string, profile: FacultyProfile) 
   save(ACCOUNTS_KEY, readAccounts().map(account => account.id === userId ? { ...account, ...profile } : account))
 }
 
-/** Same checks as the server: 1–3 areas, a limit of 1–60 students and a department. */
+/** Same checks as the server: 1–3 areas, a limit of 1–50 students and a department. */
 export function checkFacultyProfile(profile: Partial<FacultyProfile>): FacultyProfile {
   const specializations = [...new Set(profile.specializations ?? [])]
   if (!specializations.length) throw new ApiError('Choose at least one specialization.', 422)
   if (specializations.length > MAX_SPECIALIZATIONS) throw new ApiError(`Choose at most ${MAX_SPECIALIZATIONS} specializations.`, 422)
   const capacity = profile.capacity ?? DEFAULT_CAPACITY
-  if (!Number.isInteger(capacity) || capacity < 1 || capacity > 60) throw new ApiError('The student limit must be between 1 and 60.', 422)
+  if (!Number.isInteger(capacity) || capacity < 1 || capacity > MAX_CAPACITY) throw new ApiError(`The student limit must be between 1 and ${MAX_CAPACITY}.`, 422)
   const department = (profile.department ?? '').trim()
   if (department.length < 2) throw new ApiError('Enter your department.', 422)
   if (department.length > 80) throw new ApiError('Keep the department under 80 characters.', 422)

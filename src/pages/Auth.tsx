@@ -11,7 +11,7 @@ import { ApiError, api, isDemoMode } from '../services/api'
 import { DEMO_FACULTY_CODE, auth } from '../services/auth'
 import { getSession } from '../services/session'
 import { SpecializationChips } from '../components/SpecializationChips'
-import { DEFAULT_CAPACITY, MAX_SPECIALIZATIONS } from '../lib/mentorAssignment'
+import { DEFAULT_CAPACITY, MAX_CAPACITY, MAX_SPECIALIZATIONS } from '../lib/mentorAssignment'
 import { BRANCH_SUGGESTIONS } from '../lib/skills'
 import type { ProjectDomain } from '../types/models'
 
@@ -38,7 +38,7 @@ const registerSchema = z.object({
   .refine(d => d.role !== 'faculty' || d.facultyCode.length > 0, { path: ['facultyCode'], message: 'Enter the faculty access code from your department.' })
   .refine(d => d.role !== 'faculty' || (d.specializations.length >= 1 && d.specializations.length <= MAX_SPECIALIZATIONS), { path: ['specializations'], message: `Choose 1 to ${MAX_SPECIALIZATIONS} areas you can mentor.` })
   .refine(d => d.role !== 'faculty' || d.department.length >= 2, { path: ['department'], message: 'Enter your department, for example Computer Science and Engineering.' })
-  .refine(d => d.role !== 'faculty' || (/^\d+$/.test(d.capacity) && Number(d.capacity) >= 1 && Number(d.capacity) <= 60), { path: ['capacity'], message: 'Enter a number from 1 to 60.' })
+  .refine(d => d.role !== 'faculty' || (/^\d+$/.test(d.capacity) && Number(d.capacity) >= 1 && Number(d.capacity) <= MAX_CAPACITY), { path: ['capacity'], message: `Enter a number from 1 to ${MAX_CAPACITY}.` })
 
 const forgotSchema = z.object({
   email: z.email('Enter a valid email address.'),
@@ -150,7 +150,7 @@ export function Register() {
           {role === 'faculty' && <Field label="Faculty access code" icon={KeyRound} error={errors.facultyCode?.message} input={register('facultyCode')} placeholder="Code from your department" autoComplete="off" />}
           {role === 'faculty' && <Field label="Your department" icon={GraduationCap} error={errors.department?.message} input={register('department')} placeholder="Choose or type" autoComplete="off" list="department-suggestions" />}
           {role === 'faculty' && <datalist id="department-suggestions">{BRANCH_SUGGESTIONS.map(name => <option key={name} value={name} />)}</datalist>}
-          {role === 'faculty' && <Field label="Most students you can mentor" icon={UserRound} error={errors.capacity?.message} input={register('capacity')} type="number" inputMode="numeric" min={1} max={60} placeholder={String(DEFAULT_CAPACITY)} />}
+          {role === 'faculty' && <Field label="Most students you can mentor" icon={UserRound} error={errors.capacity?.message} input={register('capacity')} type="number" inputMode="numeric" min={1} max={MAX_CAPACITY} placeholder={String(DEFAULT_CAPACITY)} />}
         </div>
         {role === 'faculty' && <div className="spec-field">
           <span className="field-label" id="spec-label">Your specialization</span>
