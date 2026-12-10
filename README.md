@@ -1,6 +1,6 @@
 # Stratum — AI Academic Project Mentor
 
-Team project for the Infosys **AI Academic Project Mentor** brief (the PDF in this folder).
+Team project for the Infosys **AI Academic Project Mentor** brief.
 A student describes a project idea in 2–3 lines. Four AI agents turn it into a full blueprint: feasibility, scope and technology, a week-by-week plan, and risks. The student then tracks progress, talks to a mentor, and generates reports.
 
 ## Milestone status
@@ -111,7 +111,7 @@ docs/          ARCHITECTURE.md and DEMO_GUIDE.md
 ## Tests
 
 ```bash
-npm test        # 64 unit tests (vitest) + 28 server integration tests, including one end-to-end test
+npm test        # 64 unit tests (vitest) + 44 server integration tests, including one end-to-end test
 npm run build   # type check and production build
 ```
 
@@ -257,3 +257,10 @@ This starter uses a custom design built on React, Tailwind CSS, Motion, and Luci
 - `.env*` files are ignored by Git except the tracked `.env.example`; it contains configuration examples and no key.
 - A public repository makes its source code visible to everyone. Keep secrets and sensitive information out of it.
 - The LLM proxy binds to `127.0.0.1` and is intended for local demos. Do not expose it publicly without adding authentication, rate limiting, abuse controls, and production-grade data handling.
+
+## AI provider, password recovery and faculty notifications
+
+- **AI provider.** The API talks to any OpenAI-compatible service. Choose it in `.env` with `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_BASE_URL` and `LLM_MODEL`; add `LLM_FALLBACK_*` for a second model that is tried when the first is rate-limited, out of credits or unreachable. Keys stay on the server. When every provider fails, the API returns the reason (`code`: `quota`, `rate_limit`, `auth`, `network`, …) and never a made-up answer. `GET /health` lists the active providers.
+- **Password recovery.** `POST /auth/forgot-password` emails a link to `/reset-password?token=…`. The token is random, stored only as a SHA-256 hash, works once and expires after 30 minutes; using it signs out every older session. Email needs `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS` and `MAIL_FROM`. Without them, development prints the link in the API console and production refuses the request.
+- **Faculty notifications.** Creating a project saves a notification for its assigned mentor (or for every faculty member when no mentor could be assigned). `GET /faculty/notifications`, `POST /faculty/notifications/:id/read` and `POST /faculty/notifications/read-all` serve the bell menu and the sign-in popup; the dashboard asks again every 30 seconds.
+- **Development server.** Tailwind only scans `src/`, and Vite ignores `server/data/`, so database writes no longer reload the page.

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { Suspense, lazy, useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { ArrowRight, BookOpen, BrainCircuit, Check, ChevronDown, CircleAlert, CircleCheck, Clock3, FileText, FolderKanban, Gauge, Layers3, LifeBuoy, Lightbulb, MessageCircle, LoaderCircle, Package, ShieldAlert, Sparkles, Sprout, Target, UsersRound, type LucideIcon } from 'lucide-react'
 import { useAuth } from '../auth/AuthContext'
@@ -9,7 +9,8 @@ import { api } from '../services/api'
 import { PROFICIENCY_LABELS, SKILL_CATALOG, projectTypeLabel } from '../lib/skills'
 import { skillFit, type SkillFitStatus } from '../agents/engine'
 import { IdeaEstimator } from '../components/IdeaEstimator'
-import { ProjectAnalytics } from '../components/ProjectAnalytics'
+// The charts library is large, so it loads only when the signed-in dashboard shows the analytics.
+const ProjectAnalytics = lazy(() => import('../components/ProjectAnalytics').then(module => ({ default: module.ProjectAnalytics })))
 import { AGENTS } from '../agents/registry'
  
 import type { MilestoneStatus, Proficiency, ProjectIdea, RunStatus, StudentProfile } from '../types/models'
@@ -252,7 +253,7 @@ function Dashboard({ name, profile }: { name: string; profile: StudentProfile | 
         </ul>
       )}
 
-      {profile && !loading && <div className="dashboard-analytics-wrap"><ProjectAnalytics projects={projects ?? []} /></div>}
+      {profile && !loading && <div className="dashboard-analytics-wrap"><Suspense fallback={null}><ProjectAnalytics projects={projects ?? []} /></Suspense></div>}
 
       <div className="dash-grid">
         <div className="dash-col">

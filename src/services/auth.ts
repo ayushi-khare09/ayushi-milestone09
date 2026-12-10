@@ -90,17 +90,29 @@ export const auth = {
   },
 
   /**
-   * Forgot password: sets a new password for the account with this email.
-   * NOTE: by design choice there is no check that the person owns the email (no emailed link
-   * or code), so anyone who knows a student's email can change their password. Acceptable for
-   * the classroom demo only; see docs/ARCHITECTURE.md §4 before using this for real accounts.
+   * Server mode, step 1 of password recovery: asks the backend to email a single-use reset link.
+   * The answer is the same whether or not the email has an account. `delivery` says how the link
+   * travels: by email, or (only when no email service is configured) to the backend console.
+   */
+  async requestPasswordReset(rawEmail: string): Promise<{ delivery: 'email' | 'console'; message: string }> {
+    if (isDemoMode) throw new ApiError('Password reset by email needs the server backend.')
+    return http<{ delivery: 'email' | 'console'; message: string }>('/auth/forgot-password', { method: 'POST', body: JSON.stringify({ email: normaliseEmail(rawEmail) }) })
+  },
+
+  /** Server mode, step 2: sets the new password with the token from the emailed link. The token works once. */
+  async resetPasswordWithToken(token: string, password: string): Promise<{ message: string }> {
+    if (isDemoMode) throw new ApiError('Password reset by email needs the server backend.')
+    return http<{ message: string }>('/auth/reset-password', { method: 'POST', body: JSON.stringify({ token, password }) })
+  },
+
+  /**
+   * Demo mode only (accounts live in this browser, there is no server and no email): sets a new
+   * password for the demo account with this email. Anyone using this browser can do that, which is
+   * acceptable only because demo accounts are not real accounts. Server mode never uses this.
    */
   async resetPasswordByEmail(rawEmail: string, password: string): Promise<void> {
     const email = normaliseEmail(rawEmail)
-    if (!isDemoMode) {
-      await http<void>('/auth/reset-password', { method: 'POST', body: JSON.stringify({ email, password }) })
-      return
-    }
+    if (!isDemoMode) throw new ApiError('Use the emailed reset link to change your password.')
     const accounts = readAccounts()
     const account = accounts.find(a => a.email === email)
     if (!account) throw new ApiError('No account found with this email.', 404)

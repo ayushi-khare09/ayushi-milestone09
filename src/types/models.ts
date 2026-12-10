@@ -349,11 +349,26 @@ export interface FacultyInsight {
   evidence: { projectId: string; fact: string }[]
   recommendations: string[]
   caveats: string[]
+  /** Which AI provider and model wrote this answer. Present on every AI-generated insight. */
+  source?: { kind: 'ai'; role?: string; provider?: string; model?: string; host?: string }
+}
+
+/** Saved on the server when a student creates a project; one per faculty member and project. */
+export interface FacultyNotification {
+  id: string
+  kind: 'new-project'
+  projectId: string
+  projectTitle: string
+  studentId: string
+  studentName: string
+  createdAt: ISODate
+  read: boolean
+  readAt?: ISODate | null
 }
 
 // ── Faculty workspace additions ──
 
-export type FacultyRequestCategory = 'message' | 'doubt' | 'review' | 'approval' | 'update'
+export type FacultyRequestCategory = 'message' | 'doubt' | 'review' | 'approval' | 'update' | 'new-project'
 export type FacultyRequestPriority = 'high' | 'medium' | 'low'
 
 export interface FacultyRequest {

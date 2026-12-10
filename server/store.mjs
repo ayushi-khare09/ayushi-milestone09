@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
-import { createHmac, randomBytes, scrypt as scryptCb, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, scrypt as scryptCb, timingSafeEqual } from 'node:crypto'
 import { promisify } from 'node:util'
 import { mkdirSync } from 'node:fs'
 import { dirname, isAbsolute, resolve } from 'node:path'
@@ -26,6 +26,9 @@ CREATE TABLE IF NOT EXISTS mentor_summaries(project_id TEXT PRIMARY KEY REFERENC
 CREATE TABLE IF NOT EXISTS faculty_profiles(user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, specializations TEXT NOT NULL DEFAULT '[]', capacity INTEGER NOT NULL DEFAULT 15);
 CREATE TABLE IF NOT EXISTS project_mentors(project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, faculty_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, method TEXT NOT NULL CHECK(method IN ('auto','manual')), assigned_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS faculty_notes(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, faculty_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, text TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS password_resets(id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL, used_at INTEGER, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS faculty_notifications(id TEXT PRIMARY KEY, faculty_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, created_at TEXT NOT NULL, read_at TEXT, UNIQUE(faculty_id, project_id, kind));
+CREATE INDEX IF NOT EXISTS ix_faculty_notifications_faculty ON faculty_notifications(faculty_id, created_at);
 CREATE INDEX IF NOT EXISTS ix_projects_student ON projects(student_id);
 CREATE INDEX IF NOT EXISTS ix_runs_project ON runs(project_id);
 CREATE INDEX IF NOT EXISTS ix_mentor_messages_project ON mentor_messages(project_id, created_at);
@@ -161,6 +164,18 @@ export function listProjects(user, studentId) { return db.prepare('SELECT p.data
 export function saveRun(run) { db.prepare('INSERT INTO runs(id,project_id,status,data,created_at) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,data=excluded.data').run(run.id,run.projectId,run.status,JSON.stringify(run),run.createdAt); }
 export function getRun(user, runId) { const row=db.prepare('SELECT r.data FROM runs r JOIN projects p ON p.id=r.project_id JOIN profiles s ON s.id=p.student_id WHERE r.id=? AND s.user_id=?').get(runId,user.id); return row?JSON.parse(row.data):null }
 export function requestCancel(user, runId) { return db.prepare('UPDATE runs SET cancel_requested=1 WHERE id=? AND project_id IN (SELECT p.id FROM projects p JOIN profiles s ON s.id=p.student_id WHERE s.user_id=?) AND status IN (\'queued\',\'running\')').run(runId,user.id).changes>0 }
+/** Runs still queued or running when the server starts were interrupted by a restart: mark them failed so the student can retry. */
+export function failInterruptedRuns() {
+  const rows = db.prepare("SELECT data FROM runs WHERE status IN ('queued','running')").all()
+  for (const row of rows) {
+    const run = JSON.parse(row.data)
+    const finishedAt = now()
+    const error = 'The server restarted before this analysis finished. Start the analysis again.'
+    run.steps = (run.steps ?? []).map(step => step.status === 'queued' || step.status === 'running' ? { ...step, status: 'failed', finishedAt, error } : step)
+    saveRun({ ...run, status: 'failed', finishedAt, error })
+  }
+  return rows.length
+}
 export function isCancelled(runId) { return Boolean(db.prepare('SELECT cancel_requested FROM runs WHERE id=?').get(runId)?.cancel_requested) }
 export function deleteProject(user, projectId) { return db.prepare('DELETE FROM projects WHERE id=? AND student_id IN (SELECT id FROM profiles WHERE user_id=?)').run(projectId,user.id).changes>0 }
 
@@ -345,6 +360,80 @@ export function assignUnassigned() {
   let assigned = 0
   for (const row of rows) if (assignMentor(JSON.parse(row.data))) assigned += 1
   return assigned
+}
+
+// ── Password recovery: single-use, time-limited links. Only a hash of each token is stored. ──
+export const RESET_TOKEN_MINUTES = 30
+const hashToken = (token) => createHash('sha256').update(token).digest('hex')
+
+/** Starts a password reset for this email. Returns null when no account uses it (the caller must not reveal that). */
+export function createPasswordReset(email) {
+  const user = db.prepare('SELECT id,name,email FROM users WHERE email=?').get(String(email).trim().toLowerCase())
+  if (!user) return null
+  // A new request replaces any earlier link that was not used.
+  db.prepare('DELETE FROM password_resets WHERE user_id=? AND used_at IS NULL').run(user.id)
+  db.prepare('DELETE FROM password_resets WHERE expires_at < ?').run(Math.floor(Date.now() / 1000) - 24 * 60 * 60)
+  const token = randomBytes(32).toString('base64url')
+  const expiresAt = Math.floor(Date.now() / 1000) + RESET_TOKEN_MINUTES * 60
+  db.prepare('INSERT INTO password_resets(id,user_id,token_hash,expires_at,created_at) VALUES(?,?,?,?,?)').run(id('rst'), user.id, hashToken(token), expiresAt, now())
+  return { user, token, expiresAt }
+}
+
+/** Sets a new password with a reset token. The token works once; every open session of the account is signed out. */
+export async function resetPasswordWithToken(token, password) {
+  const invalid = () => Object.assign(new Error('This reset link is invalid or has expired. Request a new one.'), { status: 400 })
+  const tokenHash = hashToken(String(token))
+  const row = db.prepare('SELECT user_id AS userId FROM password_resets WHERE token_hash=? AND used_at IS NULL AND expires_at > ?').get(tokenHash, Math.floor(Date.now() / 1000))
+  if (!row) throw invalid()
+  const passwordHash = await hashPassword(password)
+  // Claim the token first, so two requests with the same link cannot both succeed.
+  const claimed = db.prepare('UPDATE password_resets SET used_at=? WHERE token_hash=? AND used_at IS NULL AND expires_at > ?').run(Math.floor(Date.now() / 1000), tokenHash, Math.floor(Date.now() / 1000)).changes
+  if (claimed !== 1) throw invalid()
+  db.prepare('UPDATE users SET password_hash=? WHERE id=?').run(passwordHash, row.userId)
+  db.prepare('DELETE FROM sessions WHERE user_id=?').run(row.userId)
+  return db.prepare('SELECT id,email,role FROM users WHERE id=?').get(row.userId)
+}
+
+// ── Faculty notifications: one row per faculty member and new project, kept until the project is deleted. ──
+
+/**
+ * Called once, when a student creates a project. The assigned mentor is told; a project without a
+ * mentor is announced to every faculty member, because any of them may take the student.
+ * The UNIQUE constraint means a project can never produce a second notification for the same person.
+ */
+export function notifyNewProject(project) {
+  const mentor = getMentor(project.id)
+  const recipients = mentor ? [mentor.id] : db.prepare("SELECT id FROM users WHERE role='faculty'").all().map(row => row.id)
+  const insert = db.prepare("INSERT OR IGNORE INTO faculty_notifications(id,faculty_id,project_id,kind,created_at) VALUES(?,?,?,'new-project',?)")
+  for (const facultyId of recipients) insert.run(id('ntf'), facultyId, project.id, project.createdAt ?? now())
+  return recipients.length
+}
+
+export function listFacultyNotifications(facultyId, limit = 50) {
+  return db.prepare(`SELECT n.id, n.kind, n.project_id AS projectId, n.created_at AS createdAt, n.read_at AS readAt,
+      p.data AS project, s.id AS studentId, s.data AS profile, u.name AS studentName
+    FROM faculty_notifications n
+    JOIN projects p ON p.id = n.project_id JOIN profiles s ON s.id = p.student_id JOIN users u ON u.id = s.user_id
+    WHERE n.faculty_id = ? ORDER BY n.created_at DESC, n.rowid DESC LIMIT ?`).all(facultyId, limit)
+    .map(row => ({ id: row.id, kind: row.kind, projectId: row.projectId, projectTitle: JSON.parse(row.project).title, studentId: row.studentId, studentName: row.studentName || JSON.parse(row.profile).name, createdAt: row.createdAt, read: Boolean(row.readAt), readAt: row.readAt ?? null }))
+}
+
+/** Marks one notification read. Only its own recipient can do that. */
+export function markFacultyNotificationRead(facultyId, notificationId) {
+  const found = db.prepare('SELECT id FROM faculty_notifications WHERE id=? AND faculty_id=?').get(notificationId, facultyId)
+  if (!found) return false
+  db.prepare('UPDATE faculty_notifications SET read_at=COALESCE(read_at, ?) WHERE id=?').run(now(), notificationId)
+  return true
+}
+
+export function markAllFacultyNotificationsRead(facultyId) {
+  return db.prepare('UPDATE faculty_notifications SET read_at=? WHERE faculty_id=? AND read_at IS NULL').run(now(), facultyId).changes
+}
+
+/** Faculty: the whole conversation of a project, oldest first. Callers must check the faculty role first. */
+export function getFacultyMentorMessages(projectId) {
+  if (!db.prepare('SELECT id FROM projects WHERE id=?').get(projectId)) throw Object.assign(new Error('Project not found.'), { status: 404 })
+  return db.prepare('SELECT id, project_id AS projectId, role, text, created_at AS createdAt FROM mentor_messages WHERE project_id = ? ORDER BY created_at ASC').all(projectId)
 }
 
 export function close() {

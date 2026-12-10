@@ -19,8 +19,9 @@ import { filterFacultyRows, filterOptions, hasFilters, type FacultyFilters, type
 import { load, save } from '../lib/storage'
 import { weekDeadline } from '../lib/weekTasks'
 import { api, isDemoMode } from '../services/api'
+import { getSession } from '../services/session'
 import type {
-  DoubtSession, FacultyInsight, FacultyMember, FacultyProjectView, FacultyReview, FacultyRequest,
+  DoubtSession, FacultyInsight, FacultyMember, FacultyNotification, FacultyProjectView, FacultyReview, FacultyRequest,
   MentorMessage, ProjectDomain,
 } from '../types/models'
 
@@ -54,6 +55,10 @@ export function lastUpdateText(health: ProjectHealth) {
 }
 
 const shortDate = (value: string) => new Date(value).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
+const fullDate = (value: string) => new Date(value).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
+type NotificationOverride = { read?: boolean; readAt?: string; dismissed?: boolean }
+/** How often the dashboard asks the server for new projects and notifications while it is open. */
+const REFRESH_MS = 30000
 const sessionKey = (facultyId: string) => `faculty-sessions:${facultyId}`
 const reviewKey = (facultyId: string) => `faculty-reviews:${facultyId}`
 const notificationStateKey = (facultyId: string) => `faculty-notifications:${facultyId}`
@@ -68,16 +73,27 @@ export default function FacultyDashboard() {
   const [notificationOpen, setNotificationOpen] = useState(false)
   const [notificationHovered, setNotificationHovered] = useState(false)
   const [loginPopup, setLoginPopup] = useState(false)
-  const [notificationOverrides, setNotificationOverrides] = useState<Record<string, { read?: boolean; dismissed?: boolean }>>(() =>
-    user ? load<Record<string, { read?: boolean; dismissed?: boolean }>>(notificationStateKey(user.id), {}) : {})
+  const [notificationOverrides, setNotificationOverrides] = useState<Record<string, NotificationOverride>>(() =>
+    user ? load<Record<string, NotificationOverride>>(notificationStateKey(user.id), {}) : {})
+  // New-project notifications are saved on the server, so they are waiting even if you were offline.
+  const [serverNotifications, setServerNotifications] = useState<FacultyNotification[]>([])
 
   useEffect(() => {
     let cancelled = false
-    api.getFacultyMe().then(profile => { if (!cancelled) setMe(profile) }).catch(() => undefined)
-      .then(() => api.listFacultyProjects())
-      .then(list => { if (!cancelled) setViews(list) })
-      .catch(e => { if (!cancelled) { setViews([]); setError(errorMessage(e)) } })
-    return () => { cancelled = true }
+    const refresh = (first: boolean) => api.listFacultyProjects()
+      .then(list => {
+        if (cancelled) return
+        // Keep the same list object when nothing changed, so an idle refresh does not redraw the page.
+        setViews(current => current && JSON.stringify(current) === JSON.stringify(list) ? current : list)
+        return api.listFacultyNotifications().then(items => {
+          if (!cancelled) setServerNotifications(current => JSON.stringify(current) === JSON.stringify(items) ? current : items)
+        })
+      })
+      .catch(e => { if (!cancelled && first) { setViews(current => current ?? []); setError(errorMessage(e)) } })
+    api.getFacultyMe().then(profile => { if (!cancelled) setMe(profile) }).catch(() => undefined).then(() => refresh(true))
+    // Projects a student creates while this page is open show up without signing in again.
+    const timer = window.setInterval(() => { if (document.visibilityState === 'visible') void refresh(false) }, REFRESH_MS)
+    return () => { cancelled = true; window.clearInterval(timer) }
   }, [])
 
   const allRows = useMemo<Row[]>(() => (views ?? [])
@@ -85,33 +101,53 @@ export default function FacultyDashboard() {
     .sort((a, b) => ORDER[a.health.status] - ORDER[b.health.status] || a.health.score - b.health.score), [views])
 
   const mine = allRows.filter(row => row.mentor?.id === user?.id)
+  // Your own students, plus projects that have no mentor yet (any faculty member may take those).
+  // With neither, every project is shown.
+  const visible = [...mine, ...allRows.filter(row => !row.mentor)]
+  const rows = visible.length ? visible : allRows
 
-  const notifications = useMemo<FacultyRequest[]>(() => allRows
-    .filter(row => row.mentor?.id === user?.id)
-    .filter(row => row.lastMessageAt || row.lastCheckInAt)
-    .map(row => {
-      const at = row.lastCheckInAt || row.lastMessageAt || row.project.createdAt
-      const category: FacultyRequest['category'] = row.lastCheckInAt ? 'update' : 'message'
-      const override = notificationOverrides[`n-${row.project.id}`] ?? {}
-      return {
-        id: `n-${row.project.id}`, projectId: row.project.id, studentId: row.student.id,
-        studentName: row.student.name, projectTitle: row.project.title,
-        category, message: category === 'update'
-          ? `${row.student.name} submitted a recent progress check-in.`
-          : `${row.student.name} sent a project message and may need a reply.`,
-        priority: (row.health.status === 'at-risk' ? 'high' : row.health.status === 'needs-attention' ? 'medium' : 'low') as FacultyRequest['priority'],
-        createdAt: at, read: Boolean(override.read), dismissed: Boolean(override.dismissed),
-      }
-    })
-    .filter(item => !item.dismissed)
-    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)), [allRows, notificationOverrides, user?.id])
+  const notifications = useMemo<FacultyRequest[]>(() => {
+    const created: FacultyRequest[] = serverNotifications.map(item => ({
+      id: item.id, projectId: item.projectId, studentId: item.studentId,
+      studentName: item.studentName, projectTitle: item.projectTitle,
+      category: 'new-project', message: `${item.studentName} created a new project: “${item.projectTitle}”.`,
+      priority: 'medium', createdAt: item.createdAt, read: item.read,
+      dismissed: Boolean(notificationOverrides[item.id]?.dismissed),
+    }))
+    const activity: FacultyRequest[] = allRows
+      .filter(row => row.mentor?.id === user?.id)
+      .filter(row => row.lastMessageAt || row.lastCheckInAt)
+      .map(row => {
+        const at = row.lastCheckInAt || row.lastMessageAt || row.project.createdAt
+        const category: FacultyRequest['category'] = row.lastCheckInAt ? 'update' : 'message'
+        const override = notificationOverrides[`n-${row.project.id}`] ?? {}
+        return {
+          id: `n-${row.project.id}`, projectId: row.project.id, studentId: row.student.id,
+          studentName: row.student.name, projectTitle: row.project.title,
+          category, message: category === 'update'
+            ? `${row.student.name} submitted a recent progress check-in.`
+            : `${row.student.name} sent a project message and may need a reply.`,
+          priority: (row.health.status === 'at-risk' ? 'high' : row.health.status === 'needs-attention' ? 'medium' : 'low') as FacultyRequest['priority'],
+          // Activity newer than the moment it was marked read counts as unread again.
+          createdAt: at, read: Boolean(override.read) && (!override.readAt || override.readAt >= at), dismissed: Boolean(override.dismissed),
+        }
+      })
+    return [...created, ...activity]
+      .filter(item => !item.dismissed)
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+  }, [allRows, notificationOverrides, serverNotifications, user?.id])
 
+  const unread = notifications.filter(item => !item.read)
+  // One key per sign-in: the popup greets every new session, but does not reopen on each page visit.
+  const popupKey = `faculty-popup:${user?.id}:${getSession()?.token.slice(-16) ?? ''}`
+  const unreadIds = unread.map(item => item.id).join(',')
   useEffect(() => {
-    if (notifications.length && !loginPopup) {
-      const shown = sessionStorage.getItem(`faculty-popup:${user?.id}`)
-      if (!shown) setLoginPopup(true)
-    }
-  }, [notifications.length, loginPopup, user?.id])
+    if (loginPopup || !unreadIds) return
+    let shown: string[] = []
+    try { shown = JSON.parse(sessionStorage.getItem(popupKey) ?? '[]') as string[] } catch { shown = [] }
+    // Opens after sign-in, and again when a notification arrives that has not been shown yet.
+    if (unreadIds.split(',').some(id => !shown.includes(id))) setLoginPopup(true)
+  }, [unreadIds, loginPopup, popupKey])
 
   useEffect(() => {
     if (!notificationOpen || notificationHovered) return
@@ -122,16 +158,39 @@ export default function FacultyDashboard() {
   const setTab = (next: TabId) => setParams({ tab: next }, { replace: false })
   const saveNotificationOverride = (id: string, patch: { read?: boolean; dismissed?: boolean }) => {
     if (!user) return
-    const next = { ...notificationOverrides, [id]: { ...notificationOverrides[id], ...patch } }
-    setNotificationOverrides(next)
-    save(notificationStateKey(user.id), next)
-  }
-  const markAllRead = () => {
-    notifications.forEach(item => saveNotificationOverride(item.id, { read: true }))
+    const saved = serverNotifications.find(item => item.id === id)
+    if (saved) {
+      // Read state of a new-project notification lives on the server, so it holds on every device.
+      if (!saved.read) {
+        setServerNotifications(current => current.map(item => item.id === id ? { ...item, read: true } : item))
+        api.markFacultyNotificationRead(id).catch(e => setError(errorMessage(e)))
+      }
+      if (!patch.dismissed) return
+    }
+    setNotificationOverrides(current => {
+      const next = { ...current, [id]: { ...current[id], ...patch, ...(patch.read ? { readAt: new Date().toISOString() } : {}) } }
+      save(notificationStateKey(user.id), next)
+      return next
+    })
   }
   const closeLoginPopup = () => {
-    if (user) sessionStorage.setItem(`faculty-popup:${user.id}`, '1')
+    try { sessionStorage.setItem(popupKey, JSON.stringify(notifications.map(item => item.id))) } catch { /* the popup may simply show again */ }
     setLoginPopup(false)
+  }
+  const markAllRead = () => {
+    if (!user) return
+    if (serverNotifications.some(item => !item.read)) {
+      setServerNotifications(current => current.map(item => ({ ...item, read: true })))
+      api.markAllFacultyNotificationsRead().catch(e => setError(errorMessage(e)))
+    }
+    const readAt = new Date().toISOString()
+    setNotificationOverrides(current => {
+      const next = { ...current }
+      for (const item of notifications) if (!serverNotifications.some(saved => saved.id === item.id)) next[item.id] = { ...next[item.id], read: true, readAt }
+      save(notificationStateKey(user.id), next)
+      return next
+    })
+    closeLoginPopup()
   }
 
   if (views === null) return <PageLoading message="Loading faculty workspace…" />
@@ -153,7 +212,7 @@ export default function FacultyDashboard() {
         </div>
         <div className="faculty-welcome-actions">
           <button type="button" className="faculty-notification-button" aria-label="Notifications" aria-expanded={notificationOpen} onClick={() => { setNotificationHovered(false); setNotificationOpen(value => !value) }}>
-            <Bell size={18} />{notifications.filter(item => !item.read).length > 0 && <b>{notifications.filter(item => !item.read).length}</b>}
+            <Bell size={18} />{unread.length > 0 && <b>{unread.length}</b>}
           </button>
           {notificationOpen && <div onMouseEnter={() => setNotificationHovered(true)} onMouseLeave={() => setNotificationHovered(false)}><NotificationDropdown notifications={notifications} onRead={saveNotificationOverride} onReadAll={markAllRead} onDismiss={saveNotificationOverride} /></div>}
           <button type="button" className="button button-primary" onClick={() => setTab('students')}><Users size={15} /> View students</button>
@@ -177,36 +236,37 @@ export default function FacultyDashboard() {
         ))}
       </nav>
 
-      {tab === 'overview' && <Overview rows={mine.length ? mine : allRows} allRows={allRows} onTab={setTab} />}
-      {tab === 'students' && <StudentManagement rows={mine.length ? mine : allRows} />}
-      {tab === 'projects' && <ProjectMonitoring rows={mine.length ? mine : allRows} />}
-      {tab === 'messages' && <FacultyMessaging rows={mine.length ? mine : allRows} />}
-      {tab === 'reviews' && <ReviewCenter rows={mine.length ? mine : allRows} facultyId={user?.id ?? ''} />}
-      {tab === 'sessions' && <DoubtSessions rows={mine.length ? mine : allRows} facultyId={user?.id ?? ''} />}
-      {tab === 'insights' && <AIInsights rows={mine.length ? mine : allRows} />}
-      {tab === 'calendar' && <AcademicCalendar rows={mine.length ? mine : allRows} facultyId={user?.id ?? ''} />}
-      {tab === 'reports' && <FacultyReports rows={mine.length ? mine : allRows} />}
+      {tab === 'overview' && <Overview rows={rows} allRows={allRows} onTab={setTab} />}
+      {tab === 'students' && <StudentManagement rows={rows} />}
+      {tab === 'projects' && <ProjectMonitoring rows={rows} />}
+      {tab === 'messages' && <FacultyMessaging rows={rows} />}
+      {tab === 'reviews' && <ReviewCenter rows={rows} facultyId={user?.id ?? ''} />}
+      {tab === 'sessions' && <DoubtSessions rows={rows} facultyId={user?.id ?? ''} />}
+      {tab === 'insights' && <AIInsights rows={rows} />}
+      {tab === 'calendar' && <AcademicCalendar rows={rows} facultyId={user?.id ?? ''} />}
+      {tab === 'reports' && <FacultyReports rows={rows} />}
 
-      {loginPopup && notifications.length > 0 && (
+      {loginPopup && unread.length > 0 && (
         <div className="faculty-popup-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) closeLoginPopup() }}>
           <section className="faculty-notification-popup" role="dialog" aria-modal="true" aria-labelledby="faculty-popup-title">
             <div className="faculty-popup-icon"><BellRing size={21} /></div>
             <button type="button" className="faculty-popup-close" aria-label="Close notifications" onClick={closeLoginPopup}><X size={18} /></button>
-            <p className="faculty-eyebrow">STUDENT UPDATE</p>
-            <h2 id="faculty-popup-title">{notifications.filter(item => !item.read).length} unread {notifications.filter(item => !item.read).length === 1 ? 'request' : 'requests'}</h2>
+            <p className="faculty-eyebrow">{unread.every(item => item.category === 'new-project') ? 'NEW STUDENT PROJECT' : 'STUDENT UPDATE'}</p>
+            <h2 id="faculty-popup-title">{unread.length} unread {unread.length === 1 ? 'notification' : 'notifications'}</h2>
             <div className="faculty-popup-list">
-              {notifications.slice(0, 3).map(item => (
+              {unread.slice(0, 4).map(item => (
                 <article key={item.id}>
-                  <div><strong>{item.studentName}</strong><span className={`priority priority-${item.priority}`}>{item.priority}</span></div>
+                  <div><strong>{item.studentName}</strong><span className={`priority priority-${item.priority}`}>{item.category === 'new-project' ? 'New project' : item.priority}</span></div>
                   <p>{item.message}</p>
-                  <small>{item.projectTitle} · {shortDate(item.createdAt)}</small>
+                  <small>{item.projectTitle} · {item.category === 'new-project' ? `Created ${fullDate(item.createdAt)}` : shortDate(item.createdAt)}</small>
                   <div className="faculty-popup-actions">
-                    <Link className="button button-primary button-small" to={`/faculty/projects/${item.projectId}`} onClick={closeLoginPopup}>View details</Link>
-                    <button type="button" className="button button-ghost button-small" onClick={() => { saveNotificationOverride(item.id, { read: true }); setTab('messages') }}>Reply</button>
+                    <Link className="button button-primary button-small" to={`/faculty/projects/${item.projectId}`} onClick={() => { saveNotificationOverride(item.id, { read: true }); closeLoginPopup() }}>{item.category === 'new-project' ? 'Open project' : 'View details'}</Link>
+                    {item.category !== 'new-project' && <button type="button" className="button button-ghost button-small" onClick={() => { saveNotificationOverride(item.id, { read: true }); closeLoginPopup(); setTab('messages') }}>Reply</button>}
                   </div>
                 </article>
               ))}
             </div>
+            {unread.length > 4 && <p className="faculty-popup-more">and {unread.length - 4} more in the bell menu.</p>}
             <button type="button" className="link-button faculty-popup-mark" onClick={markAllRead}>Mark all as read</button>
           </section>
         </div>
@@ -229,7 +289,7 @@ function NotificationDropdown({ notifications, onRead, onReadAll, onDismiss }: {
         <div>
           <strong>{item.studentName}</strong>
           <p>{item.message}</p>
-          <small>{shortDate(item.createdAt)}</small>
+          <small>{item.category === 'new-project' ? `${item.projectTitle} · created ${fullDate(item.createdAt)}` : shortDate(item.createdAt)}</small>
         </div>
         <div className="notification-actions">
           <Link to={`/faculty/projects/${item.projectId}`} onClick={() => onRead(item.id, { read: true })} aria-label={`Open ${item.projectTitle}`}><ArrowRight size={14} /></Link>
@@ -390,7 +450,8 @@ function FacultyMessaging({ rows }: { rows: Row[] }) {
   useEffect(() => {
     if (!selected) return
     let cancelled = false
-    api.getMentorMessages(selected).then(list => { if (!cancelled) setMessages(list) }).catch(e => { if (!cancelled) setError(errorMessage(e)) })
+    setError(null)
+    api.getFacultyMessages(selected).then(list => { if (!cancelled) setMessages(list) }).catch(e => { if (!cancelled) setError(errorMessage(e)) })
     return () => { cancelled = true }
   }, [selected])
 
@@ -557,6 +618,7 @@ function AIInsights({ rows }: { rows: Row[] }) {
       {answerLoading && <p className="faculty-insight-loading" role="status"><LoaderCircle className="spin" size={16} /> Checking project records and preparing an answer…</p>}
       {answerError && <p className="form-error faculty-insight-error" role="alert"><CircleAlert size={15} /> {answerError}</p>}
       {answer && <div className="faculty-insight-answer" role="status">
+        <p className="insight-source insight-source-ai"><Sparkles size={13} /> AI-generated{answer.source?.model ? ` · ${answer.source.model}` : ''}{answer.source?.role === 'fallback' ? ' (fallback provider)' : ''} · from saved project records</p>
         <div className="faculty-assistant-answer"><Sparkles size={16} /><p>{answer.answer}</p></div>
         {answer.evidence.length > 0 && <section><strong>Evidence from project records</strong><ul>{answer.evidence.map((item, index) => {
           const row = rows.find(candidate => candidate.project.id === item.projectId)
@@ -567,7 +629,7 @@ function AIInsights({ rows }: { rows: Row[] }) {
       </div>}
     </section>
     <section className="panel">
-      <div className="panel-head"><div><p className="faculty-eyebrow">ACTIVITY-BASED INSIGHTS</p><h2>Recommended actions</h2></div></div>
+      <div className="panel-head"><div><p className="faculty-eyebrow">ACTIVITY-BASED INSIGHTS</p><h2>Recommended actions</h2></div><span className="insight-source insight-source-rules" title="Calculated from progress, dates and scores with fixed rules. No AI is used here.">Rule-based · no AI</span></div>
       {insights.length ? <div className="faculty-insight-list">{insights.map(item => <article key={item.row.project.id}><div className="insight-icon"><AlertTriangle size={17} /></div><div><strong>{item.title}</strong><p>{item.reason}</p><small>{item.action}</small></div><Link className="button button-ghost button-small" to={`/faculty/projects/${item.row.project.id}`}>Open</Link></article>)}</div> : <p className="panel-empty">No data-based intervention is needed at this time.</p>}
     </section>
   </div>

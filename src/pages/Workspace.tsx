@@ -5,6 +5,9 @@ import { api } from '../services/api'
 import { errorMessage } from '../components/ui'
 import type { GalleryImage, PipelineRun, ProjectIdea, WorkspaceResult, YouTubeVideo } from '../types/models'
 
+/** The print window is written as raw HTML, so text placed in it must be escaped. */
+const escapeHtml = (text: string) => text.replace(/[&<>"']/g, char => `&#${char.charCodeAt(0)};`)
+
 type StudioTab = 'visualize' | 'learn'
 
 export default function Workspace() {
@@ -147,7 +150,7 @@ function MindMap({ project, run, workspace }: { project: ProjectIdea; run: Pipel
     if (!svgRef.current) return
     const printWindow = window.open('', '_blank', 'width=900,height=700')
     if (!printWindow) return
-    printWindow.document.write(`<html><head><title>${project.title} mind map</title><style>@page{size:landscape;margin:12mm}body{margin:0;display:grid;place-items:center;font-family:Arial}svg{width:100%;height:auto}</style></head><body>${new XMLSerializer().serializeToString(svgRef.current)}</body></html>`)
+    printWindow.document.write(`<html><head><title>${escapeHtml(project.title)} mind map</title><style>@page{size:landscape;margin:12mm}body{margin:0;display:grid;place-items:center;font-family:Arial}svg{width:100%;height:auto}</style></head><body>${new XMLSerializer().serializeToString(svgRef.current)}</body></html>`)
     printWindow.document.close()
     printWindow.onload = () => printWindow.print()
   }
@@ -229,7 +232,7 @@ function Architecture({ project, run, workspace }: { project: ProjectIdea; run: 
     if (!svgRef.current) return
     const printWindow = window.open('', '_blank', 'width=900,height=700')
     if (!printWindow) return
-    printWindow.document.write(`<html><head><title>${project.title} architecture</title><style>@page{size:landscape;margin:12mm}body{margin:0;display:grid;place-items:center;font-family:Arial}svg{width:100%;height:auto}</style></head><body>${new XMLSerializer().serializeToString(svgRef.current)}</body></html>`)
+    printWindow.document.write(`<html><head><title>${escapeHtml(project.title)} architecture</title><style>@page{size:landscape;margin:12mm}body{margin:0;display:grid;place-items:center;font-family:Arial}svg{width:100%;height:auto}</style></head><body>${new XMLSerializer().serializeToString(svgRef.current)}</body></html>`)
     printWindow.document.close()
     printWindow.onload = () => printWindow.print()
   }

@@ -1,4 +1,6 @@
-@import "tailwindcss";
+/* Only look for class names in src/. Without this, Tailwind watched the whole project, including the
+   SQLite database in server/data, and reloaded the page every time the API saved something. */
+@import "tailwindcss" source("./");
 
 /* ───────────────────────── Design tokens ───────────────────────── */
 :root {
@@ -2959,3 +2961,21 @@ html { scroll-padding-top: 72px; }
 @media(max-width:620px){.faculty-enterprise{gap:12px}.faculty-welcome{padding:16px}.faculty-welcome-actions .button{flex:1}.faculty-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.faculty-kpi-grid li button{min-height:108px}.faculty-chart-grid{gap:10px}.faculty-priority-list a{grid-template-columns:1fr}.faculty-messaging{display:block}.faculty-conversation-list{border-right:0;border-bottom:1px solid var(--border)}.faculty-conversation-list>button{width:50%;display:inline-grid}.faculty-conversation{min-height:480px}.faculty-message-thread article{max-width:88%}.faculty-review-layout{grid-template-columns:1fr}.faculty-review-projects{display:flex;overflow-x:auto}.faculty-review-projects button{min-width:190px}.faculty-insight-list article{grid-template-columns:38px minmax(0,1fr)}.faculty-insight-list article>.button{grid-column:2}.faculty-calendar-controls{flex-wrap:wrap}.faculty-calendar-grid{grid-template-columns:repeat(7,110px)}.faculty-calendar-list article{grid-template-columns:1fr}.faculty-report-actions{width:100%;flex-wrap:wrap}.faculty-report-actions select{flex:1}.faculty-report-summary{grid-template-columns:1fr}.faculty-notification-dropdown{right:-58px}.faculty-popup-backdrop{padding:10px}}
 
 .faculty-assistant-hint{margin:0 0 12px;color:var(--text-3);font-size:13px;line-height:1.5}.faculty-insight-loading{display:flex;align-items:center;gap:8px;margin:12px 0;color:var(--text-2);font-size:13px}.faculty-insight-error{display:flex;align-items:center;gap:7px;margin:12px 0}.faculty-insight-answer{display:grid;gap:14px;margin-top:12px}.faculty-insight-answer section{padding:12px;border:1px solid var(--border);border-radius:10px}.faculty-insight-answer section>strong{font-size:13px}.faculty-insight-answer ul{display:grid;gap:8px;margin:9px 0 0;padding-left:20px;color:var(--text-2);font-size:13px;line-height:1.5}.faculty-insight-answer li>a{display:block;color:var(--accent-text);font-weight:650}.faculty-insight-answer li>span{display:block}.visual-attribution{display:flex;flex-wrap:wrap;gap:12px;margin-top:8px}.visual-attribution a{display:inline-flex;align-items:center;gap:4px;color:var(--accent-text);font-size:12px}
+
+/* Documentation: saved documents list */
+.docs-saved { margin-top: 18px; padding: 18px; border: 1px solid var(--border); border-radius: 15px; background: var(--surface); }
+.docs-saved-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 12px; }
+.docs-saved-head h2 { margin: 4px 0 0; font-family: var(--font-heading); font-size: 17px; font-weight: 700; letter-spacing: -.01em; }
+.docs-saved-count { color: var(--text-3); font-size: 12px; }
+.docs-saved-empty { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--text-3); font-size: 14px; line-height: 1.5; }
+.docs-saved-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.docs-saved-list li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 11px; background: var(--bg); }
+.docs-saved-list li.open { border-color: var(--accent-border); box-shadow: 0 0 0 2px var(--accent-soft); }
+.docs-saved-list strong { display: block; font-size: 14px; color: var(--text); }
+.docs-saved-list small, .docs-preview-saved { display: block; margin-top: 2px; color: var(--text-3); font-size: 12px; }
+@media print { .docs-saved { display: none !important; } }
+
+/* Faculty: what wrote an insight */
+.insight-source { display: inline-flex; align-items: center; gap: 5px; width: fit-content; margin: 0; padding: 3px 9px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-3); font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+.insight-source-ai { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent-text); white-space: normal; }
+.faculty-popup-more { margin: 10px 0 0; color: var(--text-3); font-size: 12.5px; }

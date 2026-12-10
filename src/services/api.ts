@@ -7,7 +7,7 @@
 import { assessSkills } from '../lib/skills'
 import { runProjectAnalysis } from '../agents/engine'
 import { load, newId, remove, save } from '../lib/storage'
-import type { FacultyInsight, FacultyMember, FacultyNote, FacultyProfile, FacultyProjectView, GalleryImage, MentorMessage, MentorSummary, MilestoneProgress, MilestoneStatus, NewProjectIdea, PipelineRun, Proficiency, ProjectIdea, ProjectReport, StudentProfile, WorkspaceResult, YouTubeVideo } from '../types/models'
+import type { FacultyInsight, FacultyMember, FacultyNote, FacultyNotification, FacultyProfile, FacultyProjectView, GalleryImage, MentorMessage, MentorSummary, MilestoneProgress, MilestoneStatus, NewProjectIdea, PipelineRun, Proficiency, ProjectIdea, ProjectReport, StudentProfile, WorkspaceResult, YouTubeVideo } from '../types/models'
 import type { QuizQuestion } from '../lib/questionBank'
 import { completeDemoRun, deleteDemoRuns, getDemoRun, storeDemoRun, triggerDemoRun } from './demoPipeline'
 import { buildLocalMentorReply } from '../lib/mentor'
@@ -41,6 +41,9 @@ const cacheProject = (uid: string, project: ProjectIdea) => save(projectsKey(uid
 const summaryKey = (projectId: string) => `mentor-summary:${projectId}`
 const notesKey = (projectId: string) => `faculty-notes:${projectId}`
 const readNotes = (projectId: string) => load<FacultyNote[]>(notesKey(projectId), [])
+// Demo mode keeps each faculty member's notifications in this browser, like the rest of the demo data.
+const notificationsKey = (facultyId: string) => `faculty-new-projects:${facultyId}`
+const readNotifications = (facultyId: string) => load<FacultyNotification[]>(notificationsKey(facultyId), [])
 
 async function triggerBuiltInServerRun(projectId: string): Promise<PipelineRun> {
   const project = await api.getProject(projectId)
@@ -90,6 +93,17 @@ function demoAssignments(): Record<string, Assignment> {
   }
   if (JSON.stringify(assignments) !== JSON.stringify(saved)) save(ASSIGNMENTS_KEY, assignments)
   return assignments
+}
+
+/** Demo mode: tells the assigned mentor (or, without one, every faculty member) about a new project. Once per project. */
+function demoNotifyNewProject(project: ProjectIdea, studentName: string) {
+  const mentor = demoMentorOf(project.id)
+  const recipients = mentor ? [mentor.id] : demoFacultyAccounts().map(member => member.id)
+  for (const facultyId of recipients) {
+    const existing = readNotifications(facultyId)
+    if (existing.some(item => item.projectId === project.id)) continue
+    save(notificationsKey(facultyId), [{ id: newId('ntf'), kind: 'new-project' as const, projectId: project.id, projectTitle: project.title, studentId: project.studentId, studentName, createdAt: project.createdAt, read: false, readAt: null }, ...existing])
+  }
 }
 
 const demoMentorOf = (projectId: string, assignments = demoAssignments()) => {
@@ -247,6 +261,33 @@ export const api = {
     const notes = readNotes(projectId)
     if (!notes.some(note => note.id === noteId && note.authorId === faculty.id)) throw new ApiError('Note not found.', 404)
     save(notesKey(projectId), notes.filter(note => note.id !== noteId))
+  },
+
+  /** Faculty: new-project notifications saved for you, newest first. They stay until the project is deleted. */
+  async listFacultyNotifications(): Promise<FacultyNotification[]> {
+    const faculty = requireFaculty()
+    if (!isDemoMode) return http<FacultyNotification[]>('/faculty/notifications')
+    const projectIds = new Set(demoFacultyProjects(false).map(view => view.project.id))
+    return readNotifications(faculty.id).filter(item => projectIds.has(item.projectId))
+  },
+
+  async markFacultyNotificationRead(notificationId: string): Promise<void> {
+    const faculty = requireFaculty()
+    if (!isDemoMode) { await http<{ id: string; read: boolean }>(`/faculty/notifications/${encodeURIComponent(notificationId)}/read`, { method: 'POST' }); return }
+    save(notificationsKey(faculty.id), readNotifications(faculty.id).map(item => item.id === notificationId && !item.read ? { ...item, read: true, readAt: new Date().toISOString() } : item))
+  },
+
+  async markAllFacultyNotificationsRead(): Promise<void> {
+    const faculty = requireFaculty()
+    if (!isDemoMode) { await http<FacultyNotification[]>('/faculty/notifications/read-all', { method: 'POST' }); return }
+    save(notificationsKey(faculty.id), readNotifications(faculty.id).map(item => item.read ? item : { ...item, read: true, readAt: new Date().toISOString() }))
+  },
+
+  /** Faculty: the whole conversation of a student project, oldest first. */
+  async getFacultyMessages(projectId: string): Promise<MentorMessage[]> {
+    requireFaculty()
+    if (isDemoMode) return load<MentorMessage[]>(`mentor:${projectId}`, [])
+    return http<MentorMessage[]>(`/faculty/projects/${encodeURIComponent(projectId)}/messages`)
   },
 
   /** Faculty: reply to a student's project conversation. */
@@ -489,6 +530,7 @@ export const api = {
     const run = triggerDemoRun(project)
     const stored = { ...project, latestRunId: run.id }
     cacheProject(uid, stored)
+    demoNotifyNewProject(stored, getSession()?.user.name ?? profile.name)
     void completeDemoRun(project, profile, run.id)
     return { project: stored, run }
   },

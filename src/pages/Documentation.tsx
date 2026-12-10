@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { ArrowDownToLine, ArrowRight, BookOpenText, Check, CircleAlert, ClipboardList, Copy, FileCheck2, FileText, LoaderCircle, Printer, Sparkles } from 'lucide-react'
+import { ArrowDownToLine, ArrowRight, BookOpenText, Check, CircleAlert, ClipboardList, Copy, FileCheck2, FileText, FolderOpen, LoaderCircle, Printer, Sparkles } from 'lucide-react'
 import { errorMessage } from '../components/ui'
 import { Markdown } from '../components/Markdown'
 import { api } from '../services/api'
@@ -15,11 +15,19 @@ const reportOptions: { kind: ReportKind; title: string; description: string; ico
   { kind: 'final', title: 'Final Project Report', description: 'A submission-ready summary of the project blueprint.', icon: FileCheck2 },
 ]
 
+const reportTitle = (kind: ReportKind) => reportOptions.find(item => item.kind === kind)?.title ?? 'Document'
+const newestFirst = (list: ProjectReport[]) => [...list].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+const savedAt = (value: string) => new Date(value).toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' })
+
 export default function Documentation() {
   const [projects, setProjects] = useState<ProjectIdea[]>([])
   const [projectId, setProjectId] = useState('')
   const [run, setRun] = useState<PipelineRun | null>(null)
   const [generated, setGenerated] = useState<ProjectReport | null>(null)
+  // Every document generated for the selected project, loaded from where it was saved.
+  const [reports, setReports] = useState<ProjectReport[]>([])
+  const [reportsLoading, setReportsLoading] = useState(false)
+  const [reportsError, setReportsError] = useState('')
   const [generating, setGenerating] = useState<ReportKind | null>(null)
   const [copied, setCopied] = useState(false)
   const [editing, setEditing] = useState(false)
@@ -41,10 +49,15 @@ export default function Documentation() {
 
   useEffect(() => {
     let cancelled = false
-    setRun(null); setGenerated(null)
-    setError('')
+    setRun(null); setGenerated(null); setReports([])
+    setError(''); setReportsError('')
     if (!project) return () => { cancelled = true }
     setDetailLoading(true)
+    setReportsLoading(true)
+    api.listReports(project.id)
+      .then(list => { if (!cancelled) setReports(newestFirst(list)) })
+      .catch(e => { if (!cancelled) setReportsError(errorMessage(e)) })
+      .finally(() => { if (!cancelled) setReportsLoading(false) })
     const runPromise = project.latestRunId ? api.getPipelineRun(project.latestRunId) : Promise.resolve(null)
     runPromise
       .then(value => { if (!cancelled) setRun(value) })
@@ -53,7 +66,7 @@ export default function Documentation() {
     return () => { cancelled = true }
   }, [projectId])
 
-  const content = useMemo(() => generated?.content ?? '', [generated])
+  const content = useMemo(() => typeof generated?.content === 'string' ? generated.content : '', [generated])
   useEffect(() => { setDraft(generated?.content ?? ''); setEditing(false) }, [generated])
   const effectiveContent = editing ? draft : content
   const generateReportFor = async (kind: ReportKind) => {
@@ -62,14 +75,19 @@ export default function Documentation() {
     setError('')
     try {
       const report = await api.generateReport(project.id, kind)
-      setGenerated(report)
-      // Bring the new document into view once it has rendered.
-      window.setTimeout(() => previewRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60)
+      if (typeof report?.content !== 'string' || !report.content.trim()) throw new Error('The document was generated without any content. Please try again.')
+      setReports(current => newestFirst([report, ...current.filter(item => item.id !== report.id)]))
+      openReport(report)
     } catch (e) {
       setError(errorMessage(e))
     } finally {
       setGenerating(null)
     }
+  }
+  const openReport = (report: ProjectReport) => {
+    setGenerated(report)
+    // Bring the document into view once it has rendered.
+    window.setTimeout(() => previewRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60)
   }
   const downloadFile = (blob: Blob, extension: string) => {
     if (!project || !generated) return
@@ -118,9 +136,23 @@ export default function Documentation() {
         </article>
       })}
     </div>
+    <section className="docs-saved" aria-labelledby="docs-saved-title">
+      <div className="docs-saved-head"><div><span className="muted-label">SAVED DOCUMENTS</span><h2 id="docs-saved-title">Your documents for this project</h2></div>{reports.length > 0 && <span className="docs-saved-count">{reports.length} saved</span>}</div>
+      {reportsLoading ? <p className="docs-saved-empty" role="status"><LoaderCircle size={15} className="spin" /> Loading saved documents…</p>
+        : reportsError ? <p className="form-error" role="alert"><CircleAlert size={15} /> Your saved documents could not be loaded: {reportsError}</p>
+        : reports.length === 0 ? <p className="docs-saved-empty">No documents yet. Generate one above and it is saved here, so you can open it again any time.</p>
+        : <ul className="docs-saved-list">{reports.map(report => {
+          const open = generated?.id === report.id
+          return <li key={report.id} className={open ? 'open' : undefined}>
+            <span className={`docs-report-icon ${report.kind}`}><FileText size={16} /></span>
+            <div><strong>{reportTitle(report.kind)}</strong><small>Saved {savedAt(report.createdAt)}</small></div>
+            <button type="button" className={open ? 'button button-primary button-small' : 'button button-ghost button-small'} onClick={() => openReport(report)} aria-pressed={open}><FolderOpen size={14} /> {open ? 'Viewing' : 'Open'}</button>
+          </li>
+        })}</ul>}
+    </section>
     {generated && <section className="docs-preview" aria-labelledby="docs-preview-title" ref={previewRef}>
-      <div className="docs-preview-head"><div><span className="muted-label">REPORT PREVIEW</span><h2 id="docs-preview-title">{reportOptions.find(item => item.kind === generated.kind)?.title}</h2></div><div className="docs-export-actions"><button type="button" className="button button-ghost" onClick={() => setEditing(value => !value)}>{editing ? 'Preview' : 'Edit content'}</button><button type="button" className="button button-primary" onClick={() => window.print()}><Printer size={15} /> Save as PDF</button><button type="button" className="button button-ghost" onClick={downloadWord}><FileText size={15} /> Word (.doc)</button><button type="button" className="button button-ghost" onClick={download}><ArrowDownToLine size={15} /> Markdown</button><button type="button" className="button button-ghost" onClick={copy}>{copied ? <><Check size={15} /> Copied</> : <><Copy size={15} /> Copy</>}</button></div></div>
-      {editing ? <div className="docs-editor"><label htmlFor="synopsis-editor">Edit generated content</label><textarea id="synopsis-editor" value={draft} onChange={event => setDraft(event.target.value)} /></div> : <div className="docs-paper"><Markdown className="doc-render" text={effectiveContent} /></div>}
+      <div className="docs-preview-head"><div><span className="muted-label">REPORT PREVIEW</span><h2 id="docs-preview-title">{reportTitle(generated.kind)}</h2><small className="docs-preview-saved">Saved {savedAt(generated.createdAt)}</small></div><div className="docs-export-actions"><button type="button" className="button button-ghost" onClick={() => setEditing(value => !value)}>{editing ? 'Preview' : 'Edit content'}</button><button type="button" className="button button-primary" onClick={() => window.print()}><Printer size={15} /> Save as PDF</button><button type="button" className="button button-ghost" onClick={downloadWord}><FileText size={15} /> Word (.doc)</button><button type="button" className="button button-ghost" onClick={download}><ArrowDownToLine size={15} /> Markdown</button><button type="button" className="button button-ghost" onClick={copy}>{copied ? <><Check size={15} /> Copied</> : <><Copy size={15} /> Copy</>}</button></div></div>
+      {editing ? <div className="docs-editor"><label htmlFor="synopsis-editor">Edit generated content</label><textarea id="synopsis-editor" value={draft} onChange={event => setDraft(event.target.value)} /></div> : effectiveContent.trim() ? <div className="docs-paper"><Markdown className="doc-render" text={effectiveContent} /></div> : <p className="form-error" role="alert"><CircleAlert size={15} /> This document has no content. Generate it again.</p>}
       <p className="docs-preview-note">Generated from your saved project information, analysis, and milestone updates. Save as PDF opens your browser’s print dialog; choose “Save as PDF.” The Word file opens in Word-compatible applications.</p>
     </section>}
   </section>

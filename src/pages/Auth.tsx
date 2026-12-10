@@ -2,7 +2,7 @@ import { useState, type InputHTMLAttributes, type KeyboardEvent, type ReactNode 
 import { useForm, type UseFormRegisterReturn } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
-import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom'
+import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { ArrowLeft, Check, CircleAlert, CircleCheck, Eye, EyeOff, GraduationCap, Info, KeyRound, LoaderCircle, LockKeyhole, Mail, Orbit, Presentation, UserRound, type LucideIcon } from 'lucide-react'
 import { useAuth } from '../auth/AuthContext'
 import { AnimatedBackground } from '../components/AnimatedBackground'
@@ -42,6 +42,13 @@ const registerSchema = z.object({
 
 const forgotSchema = z.object({
   email: z.email('Enter a valid email address.'),
+  password: newPassword,
+  confirm: z.string().min(1, 'Please re-enter your new password.'),
+}).refine(d => d.password === d.confirm, { path: ['confirm'], message: "Passwords don't match." })
+
+const forgotEmailSchema = z.object({ email: z.email('Enter a valid email address.') })
+
+const resetSchema = z.object({
   password: newPassword,
   confirm: z.string().min(1, 'Please re-enter your new password.'),
 }).refine(d => d.password === d.confirm, { path: ['confirm'], message: "Passwords don't match." })
@@ -158,7 +165,93 @@ export function Register() {
   )
 }
 
+/**
+ * Forgot password. With the server backend this asks for an emailed, single-use reset link.
+ * Demo mode has no server or email, so it keeps its in-browser reset of demo accounts.
+ */
 export function ForgotPassword() {
+  return isDemoMode ? <DemoForgotPassword /> : <RequestPasswordReset />
+}
+
+function RequestPasswordReset() {
+  const state = useLocation().state as FromState
+  const [sent, setSent] = useState<{ delivery: 'email' | 'console'; message: string; email: string } | null>(null)
+  const { register, handleSubmit, setError, formState: { errors, isSubmitting } } = useForm<z.infer<typeof forgotEmailSchema>>({
+    resolver: zodResolver(forgotEmailSchema), mode: 'onSubmit', reValidateMode: 'onChange', defaultValues: { email: state?.email ?? '' },
+  })
+
+  const submit = handleSubmit(async ({ email }) => {
+    try {
+      const result = await auth.requestPasswordReset(email)
+      setSent({ ...result, email: email.trim() })
+    } catch (e) {
+      setError('root', { message: errorMessage(e) })
+    }
+  })
+
+  return (
+    <AuthCard
+      icon={LockKeyhole}
+      title="Reset your password"
+      text="Enter the email you signed up with. We will send you a link to choose a new password."
+      footer={<Link to="/sign-in" state={{ from: state?.from, email: sent?.email }}><ArrowLeft size={14} /> Back to sign in</Link>}
+    >
+      {sent ? <div role="status">
+        <p className={sent.delivery === 'email' ? 'form-success' : 'auth-note'}>{sent.delivery === 'email' ? <CircleCheck size={15} /> : <Info size={14} />} <span>{sent.message}</span></p>
+        {sent.delivery === 'email' && <p className="auth-note"><Info size={14} /> <span>Check the inbox and spam folder of <strong>{sent.email}</strong>. The link works once.</span></p>}
+        <button type="button" className="button button-ghost form-submit" onClick={() => setSent(null)}>Use a different email</button>
+      </div> : <form onSubmit={submit} noValidate>
+        {errors.root && <p className="form-error" role="alert"><CircleAlert size={15} /> {errors.root.message}</p>}
+        <Field label="Email" icon={Mail} error={errors.email?.message} input={register('email')} type="email" placeholder="name@college.edu" autoComplete="email" inputMode="email" autoFocus />
+        <SubmitButton busy={isSubmitting} busyLabel="Sending…">Send reset link</SubmitButton>
+      </form>}
+    </AuthCard>
+  )
+}
+
+/** The page the emailed link opens: choose a new password with the single-use token in the address. */
+export function ResetPassword() {
+  const navigate = useNavigate()
+  const [params] = useSearchParams()
+  const token = params.get('token') ?? ''
+  const { register, handleSubmit, watch, setError, formState: { errors, isSubmitting } } = useForm<z.infer<typeof resetSchema>>({
+    resolver: zodResolver(resetSchema), mode: 'onSubmit', reValidateMode: 'onChange', defaultValues: { password: '', confirm: '' },
+  })
+  const password = watch('password')
+  const confirm = watch('confirm')
+  const matches = confirm.length > 0 && confirm === password && !errors.confirm
+
+  const submit = handleSubmit(async data => {
+    try {
+      const result = await auth.resetPasswordWithToken(token, data.password)
+      navigate('/sign-in', { replace: true, state: { notice: result.message } })
+    } catch (e) {
+      setError('root', { message: errorMessage(e) })
+    }
+  })
+
+  return (
+    <AuthCard
+      icon={LockKeyhole}
+      title="Choose a new password"
+      text="This link works once. After saving, sign in with your new password."
+      footer={<Link to="/sign-in"><ArrowLeft size={14} /> Back to sign in</Link>}
+    >
+      {!token || isDemoMode ? <div>
+        <p className="form-error" role="alert"><CircleAlert size={15} /> This reset link is missing its code or cannot be used here. Request a new link.</p>
+        <Link className="button button-primary form-submit" to="/forgot-password">Request a new link</Link>
+      </div> : <form onSubmit={submit} noValidate>
+        {errors.root && <p className="form-error" role="alert"><CircleAlert size={15} /> <span>{errors.root.message} <Link to="/forgot-password">Request a new link</Link></span></p>}
+        <PasswordField label="New password" error={errors.password?.message} input={register('password')} autoComplete="new-password" describedBy="password-rules" autoFocus />
+        <PasswordStrength password={password} />
+        <PasswordField label="Confirm new password" error={errors.confirm?.message} input={register('confirm')} autoComplete="new-password" success={matches ? 'Passwords match' : undefined} />
+        <SubmitButton busy={isSubmitting} busyLabel="Saving…">Save new password</SubmitButton>
+      </form>}
+    </AuthCard>
+  )
+}
+
+function DemoForgotPassword() {
   const navigate = useNavigate()
   const state = useLocation().state as FromState
   const { register, handleSubmit, watch, setError, formState: { errors, isSubmitting } } = useForm<z.infer<typeof forgotSchema>>({
@@ -182,7 +275,7 @@ export function ForgotPassword() {
     <AuthCard
       icon={LockKeyhole}
       title="Reset your password"
-      text="Enter the email you signed up with and choose a new password."
+      text="Demo mode: accounts live in this browser, so you can set a new password here directly."
       footer={<Link to="/sign-in" state={{ from: state?.from }}><ArrowLeft size={14} /> Back to sign in</Link>}
     >
       <form onSubmit={submit} noValidate>

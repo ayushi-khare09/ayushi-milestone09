@@ -19,7 +19,9 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   } catch {
     throw new ApiError(`Could not reach the backend at ${BASE_URL}. Keep the backend running, then check ${BASE_URL}/health. If that page loads, restart Vite so it reloads VITE_API_BASE_URL.`)
   }
-  if (response.status === 401 && token) {
+  // A 401 from sign-in or registration is about the submitted form, not about the saved session.
+  const signingIn = path === '/auth/login' || path === '/auth/register' || path === '/auth/forgot-password' || path === '/auth/reset-password'
+  if (response.status === 401 && token && !signingIn) {
     setSession(null)
     throw new ApiError('Your session has expired. Please sign in again.', 401)
   }

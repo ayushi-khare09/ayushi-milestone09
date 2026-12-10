@@ -8,13 +8,14 @@
     "dev:api": "node --env-file-if-exists=.env --env-file-if-exists=server/.env server/index.mjs",
     "build": "tsc -b && vite build --configLoader runner",
     "preview": "vite preview",
-    "test": "vitest run --configLoader runner && node --test server/api.integration.mjs"
+    "test": "vitest run --configLoader runner && node --test server/api.integration.mjs server/features.integration.mjs"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",
     "@tailwindcss/vite": "^4.1.14",
     "lucide-react": "^0.468.0",
     "motion": "^12.23.24",
+    "nodemailer": "^7.0.13",
     "react": "^19.1.1",
     "react-dom": "^19.1.1",
     "react-hook-form": "^7.62.0",

@@ -1,6 +1,6 @@
 import test, { after, before } from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
 import { spawn } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -9,6 +9,8 @@ import { join } from 'node:path'
 import { searchUnsplashImages, searchYouTubeVideos } from './integrations.mjs'
 
 let mock, apiProcess, apiUrl, folder, providerCalls=0, providerDelayMs=0, providerMode='invalid', systemPrompts=[], retryMessages=[], feasibilityCalls=0, providerContexts=[]
+// The API reads the developer's .env at startup. These blanks keep local settings (provider, fallback model, email) out of the tests.
+const CLEAN_ENV={LLM_PROVIDER:'',LLM_MODEL:'',LLM_REASONING_EFFORT:'',LLM_FALLBACK_PROVIDER:'',LLM_FALLBACK_API_KEY:'',LLM_FALLBACK_BASE_URL:'',LLM_FALLBACK_MODEL:'',LLM_INSIGHTS_CONTEXT_CHARS:'',SMTP_HOST:'',SMTP_USER:'',SMTP_PASS:'',MAIL_FROM:'',NODE_ENV:''}
 const FACULTY_CODE='faculty-test-code'
 const request=async(path,{token,method='GET',body}={})=>fetch(`${apiUrl}${path}`,{method,headers:{...(body?{'Content-Type':'application/json'}:{}),...(token?{Authorization:`Bearer ${token}`}:{})},body:body?JSON.stringify(body):undefined})
 const unusedPort=()=>new Promise(resolve=>{const server=createServer();server.listen(0,'127.0.0.1',()=>{const port=server.address().port;server.close(()=>resolve(port))})})
@@ -56,7 +58,7 @@ before(async()=>{
   await new Promise(resolve=>mock.listen(0,'127.0.0.1',resolve))
   const providerPort=mock.address().port
   const port=await unusedPort();apiUrl=`http://127.0.0.1:${port}`
-  apiProcess=spawn(process.execPath,['server/index.mjs'],{cwd:process.cwd(),env:{...process.env,PORT:String(port),FRONTEND_ORIGIN:'http://localhost:5173',JWT_SECRET:'integration-test-only-secret',LLM_API_KEY:'mock-key',LLM_BASE_URL:`http://127.0.0.1:${providerPort}/v1`,DB_PATH:join(folder,'test.sqlite'),FACULTY_ACCESS_CODE:FACULTY_CODE}})
+  apiProcess=spawn(process.execPath,['server/index.mjs'],{cwd:process.cwd(),env:{...process.env,...CLEAN_ENV,PORT:String(port),FRONTEND_ORIGIN:'http://localhost:5173',JWT_SECRET:'integration-test-only-secret',LLM_API_KEY:'mock-key',LLM_BASE_URL:`http://127.0.0.1:${providerPort}/v1`,DB_PATH:join(folder,'test.sqlite'),FACULTY_ACCESS_CODE:FACULTY_CODE}})
   let ready=false
   for(let i=0;i<80;i++) { try {const response=await fetch(`${apiUrl}/health`);if(response.ok){ready=true;break}}catch{} await new Promise(resolve=>setTimeout(resolve,100)) }
   assert.equal(ready,true,'API server should start')
@@ -692,7 +694,7 @@ test('a backend without an LLM key supports labelled built-in analysis, workspac
   const fallbackFolder=await mkdtemp(join(tmpdir(),'projectmentor-no-llm-'))
   const port=await unusedPort()
   const base=`http://127.0.0.1:${port}`
-  const child=spawn(process.execPath,['server/index.mjs'],{cwd:process.cwd(),env:{...process.env,PORT:String(port),FRONTEND_ORIGIN:'http://localhost:5173',JWT_SECRET:'fallback-test-only-secret',LLM_API_KEY:'',DB_PATH:join(fallbackFolder,'fallback.sqlite')}})
+  const child=spawn(process.execPath,['server/index.mjs'],{cwd:process.cwd(),env:{...process.env,...CLEAN_ENV,PORT:String(port),FRONTEND_ORIGIN:'http://localhost:5173',JWT_SECRET:'fallback-test-only-secret',LLM_API_KEY:'',DB_PATH:join(fallbackFolder,'fallback.sqlite')}})
   const call=(path,{token,method='GET',body}={})=>fetch(`${base}${path}`,{method,headers:{...(body?{'Content-Type':'application/json'}:{}),...(token?{Authorization:`Bearer ${token}`}:{})},body:body?JSON.stringify(body):undefined})
   try {
     let ready=false
@@ -726,5 +728,72 @@ test('a backend without an LLM key supports labelled built-in analysis, workspac
   } finally {
     if(child.exitCode===null){child.kill();await new Promise(resolve=>child.once('exit',resolve))}
     await rm(fallbackFolder,{recursive:true,force:true})
+  }
+})
+
+test('unknown routes and malformed faculty profile bodies return a readable message',async()=>{
+  const missing=await request('/no-such-route')
+  assert.equal(missing.status,404)
+  assert.equal((await missing.json()).message,'Endpoint not found.')
+  const faculty=await (await request('/auth/register',{method:'POST',body:{name:'Dr Null',email:'null-body@example.test',password:'SecurePass123',role:'faculty',facultyCode:FACULTY_CODE,department:'Physics',specializations:['web']}})).json()
+  // "null" is valid JSON, but it is not a faculty profile.
+  const response=await fetch(`${apiUrl}/faculty/me`,{method:'PUT',headers:{'Content-Type':'application/json',Authorization:`Bearer ${faculty.token}`},body:'null'})
+  assert.equal(response.status,422)
+})
+
+test('a request body split in the middle of a multi-byte character is decoded correctly',async()=>{
+  const name='Zoë Ångström'
+  const payload=Buffer.from(JSON.stringify({name,email:'split-bytes@example.test',password:'SecurePass123'}))
+  const cut=payload.indexOf(Buffer.from('ë'))+1
+  const result=await new Promise((resolve,reject)=>{
+    const outgoing=httpRequest({host:'127.0.0.1',port:new URL(apiUrl).port,path:'/auth/register',method:'POST',headers:{'Content-Type':'application/json','Content-Length':payload.length}},incoming=>{
+      const chunks=[]
+      incoming.on('data',chunk=>chunks.push(chunk))
+      incoming.on('end',()=>resolve({status:incoming.statusCode,body:JSON.parse(Buffer.concat(chunks).toString())}))
+    })
+    outgoing.on('error',reject)
+    outgoing.write(payload.subarray(0,cut))
+    setTimeout(()=>outgoing.end(payload.subarray(cut)),200)
+  })
+  assert.equal(result.status,201)
+  assert.equal(result.body.user.name,name)
+})
+
+test('runs left active by a server restart are marked failed at startup',async()=>{
+  const restartFolder=await mkdtemp(join(tmpdir(),'projectmentor-restart-'))
+  const dbPath=join(restartFolder,'restart.sqlite')
+  const start=async()=>{
+    const port=await unusedPort()
+    const base=`http://127.0.0.1:${port}`
+    const child=spawn(process.execPath,['server/index.mjs'],{cwd:process.cwd(),env:{...process.env,...CLEAN_ENV,PORT:String(port),FRONTEND_ORIGIN:'http://localhost:5173',JWT_SECRET:'restart-test-only-secret',LLM_API_KEY:'',DB_PATH:dbPath}})
+    let ready=false
+    for(let i=0;i<80;i++){try{const response=await fetch(`${base}/health`);if(response.ok){ready=true;break}}catch{}await new Promise(resolve=>setTimeout(resolve,100))}
+    assert.equal(ready,true,'backend should start')
+    return {child,base}
+  }
+  const stop=async child=>{if(child.exitCode===null){child.kill();await new Promise(resolve=>child.once('exit',resolve))}}
+  const call=(base,path,{token,method='GET',body}={})=>fetch(`${base}${path}`,{method,headers:{...(body?{'Content-Type':'application/json'}:{}),...(token?{Authorization:`Bearer ${token}`}:{})},body:body?JSON.stringify(body):undefined})
+  let server=await start()
+  try {
+    const student=await (await call(server.base,'/auth/register',{method:'POST',body:{name:'Restart Student',email:'restart@example.test',password:'SecurePass123'}})).json()
+    const profile=await (await call(server.base,'/students',{method:'POST',token:student.token,body:{name:'Restart Student',course:'Computer Science',year:'2nd year',skills:[{skill:'JavaScript',category:'programming',level:2,selfLevel:2}],priorProjects:'one',weeklyHours:8,assessment:{score:55,level:'intermediate',strengths:['JavaScript'],growthAreas:[],verifiedShare:0,assessedAt:new Date().toISOString()}}})).json()
+    const project=await (await call(server.base,'/projects',{method:'POST',token:student.token,body:{studentId:profile.id,title:'Restart Attendance App',description:'A web application to record and review classroom attendance for a small student group.',domain:'web',durationWeeks:6}})).json()
+    await stop(server.child)
+    // The state a restart leaves behind: a run that was still working when the process ended.
+    const createdAt=new Date().toISOString()
+    const run={id:'run_interrupted',projectId:project.id,status:'running',analysisMode:'live',createdAt,steps:[{agentId:'feasibility',status:'completed',summary:'Complete.'},{agentId:'scope_tech',status:'running',startedAt:createdAt},{agentId:'planner',status:'queued'},{agentId:'risk',status:'queued'}]}
+    const db=new DatabaseSync(dbPath)
+    db.prepare('INSERT INTO runs(id,project_id,status,data,cancel_requested,created_at) VALUES(?,?,?,?,?,?)').run(run.id,project.id,run.status,JSON.stringify(run),0,createdAt)
+    db.close()
+    server=await start()
+    const response=await call(server.base,`/pipeline-runs/${run.id}`,{token:student.token})
+    assert.equal(response.status,200)
+    const recovered=await response.json()
+    assert.equal(recovered.status,'failed')
+    assert.match(recovered.error,/restarted/i)
+    assert.deepEqual(recovered.steps.map(step=>step.status),['completed','failed','failed','failed'])
+  } finally {
+    await stop(server.child)
+    await rm(restartFolder,{recursive:true,force:true})
   }
 })
